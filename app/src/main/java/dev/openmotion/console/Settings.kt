@@ -1,0 +1,45 @@
+package dev.openmotion.console
+
+import android.content.Context
+
+enum class CameraFacing { FRONT, BACK }
+
+class Settings(context: Context) {
+    private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    private val defaultPlayers = DeviceInfo.defaultPlayerCount(context)
+
+    var facing: CameraFacing
+        get() = runCatching { CameraFacing.valueOf(prefs.getString(KEY_FACING, null) ?: "") }
+            .getOrDefault(CameraFacing.FRONT)
+        set(value) = prefs.edit().putString(KEY_FACING, value.name).apply()
+
+    var players: Int
+        get() = prefs.getInt(KEY_PLAYERS, defaultPlayers).coerceIn(1, MAX_PLAYERS)
+        set(value) = prefs.edit().putInt(KEY_PLAYERS, value.coerceIn(1, MAX_PLAYERS)).apply()
+
+    var showCamera: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_CAMERA, true)
+        set(value) = prefs.edit().putBoolean(KEY_SHOW_CAMERA, value).apply()
+
+    var smoothing: Boolean
+        get() = prefs.getBoolean(KEY_SMOOTHING, true)
+        set(value) = prefs.edit().putBoolean(KEY_SMOOTHING, value).apply()
+
+    var useGpu: Boolean
+        get() = prefs.getBoolean(KEY_GPU, true)
+        set(value) = prefs.edit().putBoolean(KEY_GPU, value).apply()
+
+    var showHud: Boolean
+        get() = prefs.getBoolean(KEY_HUD, true)
+        set(value) = prefs.edit().putBoolean(KEY_HUD, value).apply()
+
+    companion object {
+        const val MAX_PLAYERS = 4
+        private const val KEY_FACING = "facing"
+        private const val KEY_PLAYERS = "players"
+        private const val KEY_SHOW_CAMERA = "show_camera"
+        private const val KEY_SMOOTHING = "smoothing"
+        private const val KEY_GPU = "use_gpu"
+        private const val KEY_HUD = "show_hud"
+    }
+}

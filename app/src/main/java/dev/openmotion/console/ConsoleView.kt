@@ -1,0 +1,189 @@
+package dev.openmotion.console
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+
+/** Full-screen renderer on its own thread, paced by vsync via lockHardwareCanvas. */
+class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
+
+    class MenuState(val title: String, val items: List<String>, val selected: Int)
+
+    @Volatile var pose: PoseFrame? = null
+    @Volatile var cameraFrame: Bitmap? = null
+    @Volatile var showCamera = true
+    @Volatile var showHud = true
+    @Volatile var hudLines: List<String> = emptyList()
+    @Volatile var statusMessage: String? = null
+    @Volatile var menu: MenuState? = null
+    @Volatile private var menuRects: List<RectF> = emptyList()
+
+    private val renderFps = RateCounter()
+    @Volatile private var running = false
+    private var renderThread: Thread? = null
+
+    private val cameraPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val dimPaint = Paint().apply { color = Color.argb(110, 0, 0, 0) }
+    private val bonePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val jointPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+    private val panelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 10, 10, 30) }
+    private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(255, 250, 204, 21) }
+    private val dest = RectF()
+
+    init {
+        holder.addCallback(this)
+    }
+
+    fun renderFps(): Float = renderFps.rate()
+
+    /** Index of the menu item at (x, y), or -1. */
+    fun menuHit(x: Float, y: Float): Int = menuRects.indexOfFirst { it.contains(x, y) }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        running = true
+        renderThread = Thread({ renderLoop() }, "render").also { it.start() }
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        running = false
+        renderThread?.join(500)
+        renderThread = null
+    }
+
+    private fun renderLoop() {
+        while (running) {
+            val canvas: Canvas? = try {
+                holder.lockHardwareCanvas()
+            } catch (t: Throwable) {
+                null
+            }
+            if (canvas == null) {
+                Thread.sleep(16)
+                continue
+            }
+            try {
+                draw(canvas, canvas.width.toFloat(), canvas.height.toFloat())
+            } finally {
+                holder.unlockCanvasAndPost(canvas)
+            }
+            renderFps.tick()
+        }
+    }
+
+    private fun draw(c: Canvas, w: Float, h: Float) {
+        c.drawColor(Color.BLACK)
+        val frame = pose
+        val bitmap = cameraFrame
+        val imgW = (frame?.imageWidth ?: bitmap?.width ?: 640).toFloat()
+        val imgH = (frame?.imageHeight ?: bitmap?.height ?: 480).toFloat()
+
+        // Letterbox the camera image into the screen.
+        val scale = minOf(w / imgW, h / imgH)
+        val dw = imgW * scale
+        val dh = imgH * scale
+        dest.set((w - dw) / 2f, (h - dh) / 2f, (w + dw) / 2f, (h + dh) / 2f)
+
+        if (showCamera && bitmap != null) {
+            c.drawBitmap(bitmap, null, dest, cameraPaint)
+            c.drawRect(dest, dimPaint)
+        }
+
+        val unit = h / 100f
+        frame?.players?.forEach { drawPlayer(c, it, unit) }
+
+        textPaint.textSize = unit * 3.2f
+        if (showHud) drawHud(c, unit)
+
+        val status = statusMessage
+            ?: if (frame != null && frame.players.isEmpty()) "Step back until your whole body is on screen" else null
+        if (status != null) drawCentered(c, status, w / 2f, h * 0.9f, unit)
+
+        val m = menu
+        if (m != null) drawMenu(c, m, w, h, unit) else menuRects = emptyList()
+    }
+
+    private fun drawPlayer(c: Canvas, p: PlayerPose, unit: Float) {
+        val color = PLAYER_COLORS[p.slot % PLAYER_COLORS.size]
+        bonePaint.color = color
+        bonePaint.strokeWidth = unit * 1.1f
+        jointPaint.color = color
+        val j = p.joints
+        for (conn in PoseTopology.CONNECTIONS) {
+            val a = j[conn[0]]
+            val b = j[conn[1]]
+            if (a.visibility < MIN_VISIBILITY || b.visibility < MIN_VISIBILITY) continue
+            c.drawLine(mapX(a.x), mapY(a.y), mapX(b.x), mapY(b.y), bonePaint)
+        }
+        for ((i, joint) in j.withIndex()) {
+            if (joint.visibility < MIN_VISIBILITY) continue
+            val r = if (i == PoseTopology.LEFT_WRIST || i == PoseTopology.RIGHT_WRIST) unit * 2.4f else unit * 0.9f
+            c.drawCircle(mapX(joint.x), mapY(joint.y), r, jointPaint)
+        }
+    }
+
+    private fun drawHud(c: Canvas, unit: Float) {
+        val lines = listOf(String.format(java.util.Locale.US, "Render %.0f fps", renderFps.rate())) + hudLines
+        val lineH = textPaint.textSize * 1.35f
+        val widest = lines.maxOf { textPaint.measureText(it) }
+        c.drawRoundRect(unit, unit, unit * 3 + widest, unit * 2 + lineH * lines.size, unit, unit, panelPaint)
+        lines.forEachIndexed { i, line ->
+            c.drawText(line, unit * 2, unit + lineH * (i + 1), textPaint)
+        }
+    }
+
+    private fun drawCentered(c: Canvas, text: String, cx: Float, cy: Float, unit: Float) {
+        val tw = textPaint.measureText(text)
+        c.drawRoundRect(cx - tw / 2 - unit * 2, cy - textPaint.textSize - unit, cx + tw / 2 + unit * 2, cy + unit * 1.5f, unit, unit, panelPaint)
+        c.drawText(text, cx - tw / 2, cy, textPaint)
+    }
+
+    private fun drawMenu(c: Canvas, m: MenuState, w: Float, h: Float, unit: Float) {
+        textPaint.textSize = unit * 4.2f
+        val rowH = unit * 8f
+        val panelW = w * 0.42f
+        val panelH = rowH * (m.items.size + 1) + unit * 2
+        val left = (w - panelW) / 2f
+        val top = (h - panelH) / 2f
+        c.drawRoundRect(left, top, left + panelW, top + panelH, unit * 2, unit * 2, panelPaint)
+        c.drawText(m.title, left + unit * 3, top + rowH * 0.7f, textPaint)
+
+        val rects = ArrayList<RectF>(m.items.size)
+        m.items.forEachIndexed { i, item ->
+            val rowTop = top + rowH * (i + 1)
+            val rect = RectF(left + unit, rowTop, left + panelW - unit, rowTop + rowH - unit)
+            rects.add(rect)
+            if (i == m.selected) {
+                c.drawRoundRect(rect, unit, unit, highlightPaint)
+                textPaint.color = Color.BLACK
+            }
+            c.drawText(item, rect.left + unit * 2, rect.centerY() + textPaint.textSize * 0.35f, textPaint)
+            textPaint.color = Color.WHITE
+        }
+        menuRects = rects
+        textPaint.textSize = unit * 3.2f
+    }
+
+    private fun mapX(x: Float) = dest.left + x * dest.width()
+    private fun mapY(y: Float) = dest.top + y * dest.height()
+
+    companion object {
+        private const val MIN_VISIBILITY = 0.5f
+        private val PLAYER_COLORS = intArrayOf(
+            Color.rgb(250, 204, 21),  // yellow
+            Color.rgb(56, 189, 248),  // sky
+            Color.rgb(244, 114, 182), // pink
+            Color.rgb(74, 222, 128),  // green
+        )
+    }
+}

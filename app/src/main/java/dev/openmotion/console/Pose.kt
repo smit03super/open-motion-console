@@ -1,0 +1,44 @@
+package dev.openmotion.console
+
+/** Normalized (0..1) landmark in the mirrored/rotated camera frame. */
+data class Joint(val x: Float, val y: Float, val visibility: Float)
+
+/** [slot] is a stable player index (0..3) kept across frames by [PlayerSmoother]. */
+class PlayerPose(val slot: Int, val joints: List<Joint>)
+
+class PoseFrame(
+    val players: List<PlayerPose>,
+    val imageWidth: Int,
+    val imageHeight: Int,
+    /** Time from submitting the frame to receiving landmarks. */
+    val inferenceMs: Long,
+    /** Time from the camera frame arriving to landmarks being ready. */
+    val latencyMs: Long,
+)
+
+/** MediaPipe Pose Landmarker 33-point topology. */
+object PoseTopology {
+    const val COUNT = 33
+    const val LEFT_SHOULDER = 11
+    const val RIGHT_SHOULDER = 12
+    const val LEFT_WRIST = 15
+    const val RIGHT_WRIST = 16
+    const val LEFT_HIP = 23
+    const val RIGHT_HIP = 24
+
+    val CONNECTIONS: Array<IntArray> = arrayOf(
+        // Face
+        intArrayOf(0, 1), intArrayOf(1, 2), intArrayOf(2, 3), intArrayOf(3, 7),
+        intArrayOf(0, 4), intArrayOf(4, 5), intArrayOf(5, 6), intArrayOf(6, 8),
+        intArrayOf(9, 10),
+        // Torso and arms
+        intArrayOf(11, 12), intArrayOf(11, 13), intArrayOf(13, 15), intArrayOf(15, 17),
+        intArrayOf(15, 19), intArrayOf(15, 21), intArrayOf(17, 19), intArrayOf(12, 14),
+        intArrayOf(14, 16), intArrayOf(16, 18), intArrayOf(16, 20), intArrayOf(16, 22),
+        intArrayOf(18, 20), intArrayOf(11, 23), intArrayOf(12, 24), intArrayOf(23, 24),
+        // Legs
+        intArrayOf(23, 25), intArrayOf(24, 26), intArrayOf(25, 27), intArrayOf(26, 28),
+        intArrayOf(27, 29), intArrayOf(28, 30), intArrayOf(29, 31), intArrayOf(30, 32),
+        intArrayOf(27, 31), intArrayOf(28, 32),
+    )
+}

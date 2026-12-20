@@ -1,0 +1,80 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Lets source be added from a phone/tablet: upload open-motion-console.zip to the repo root,
+      # and this step unpacks it, commits the files, and deletes the zip.
+      - name: Unpack uploaded source zip
+        run: |
+          if [ -f open-motion-console.zip ]; then
+            unzip -o -q open-motion-console.zip -x '.github/*'
+            git rm -q open-motion-console.zip
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            git commit -q -m "Unpack uploaded source zip"
+            git push
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Download pose model
+        run: |
+          mkdir -p app/src/main/assets
+          curl -fsSL -o app/src/main/assets/pose_landmarker_lite.task \
+            https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task
+
+      # Dev-only signing key kept in the Actions cache so builds can update each other.
+      # If the cache is evicted (7 days unused), a new key is made and the app must be reinstalled once.
+      - name: Restore signing key
+        id: key
+        uses: actions/cache@v4
+        with:
+          path: keystore/shared-debug.jks
+          key: omc-dev-signing-key-v1
+
+      - name: Create signing key
+        if: steps.key.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p keystore
+          keytool -genkeypair -storetype JKS -keystore keystore/shared-debug.jks \
+            -storepass android -keypass android -alias openmotion \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Open Motion Debug"
+
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Name APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk "OpenMotion-${{ github.run_number }}.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenMotion-${{ github.run_number }}
+          path: OpenMotion-${{ github.run_number }}.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          body: Automatic build. Download the APK below on the device and install it.
+          files: OpenMotion-${{ github.run_number }}.apk

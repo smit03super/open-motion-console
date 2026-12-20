@@ -1,0 +1,10 @@
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+.DS_Store
+# Downloaded at build time (see .github/workflows/build.yml)
+app/src/main/assets/*.task
+# Created by CI (see .github/workflows/build.yml)
+keystore/*.jks
