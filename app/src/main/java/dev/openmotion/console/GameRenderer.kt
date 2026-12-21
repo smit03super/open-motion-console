@@ -22,6 +22,14 @@ class GameRenderer(private val playerColors: IntArray) {
     private val panel = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 10, 10, 30) }
     private val arcBounds = RectF()
 
+    // Text caches: rebuilt only when the value they show changes, not every frame.
+    private var timerSecs = -1
+    private var timerText = ""
+    private val labelKey = LongArray(LABEL_SLOTS) { -1 }
+    private val labelText = arrayOfNulls<String>(LABEL_SLOTS)
+    private var resultsRound = -1
+    private var resultsText: List<String> = emptyList()
+
     fun draw(c: Canvas, game: SliceGame, dest: RectF) {
         val s = dest.height()
         val unit = s / 100f
@@ -68,11 +76,14 @@ class GameRenderer(private val playerColors: IntArray) {
 
         when (game.phase) {
             SliceGame.Phase.PLAYING -> drawScoreboard(c, game, dest, unit)
-            SliceGame.Phase.READY -> drawOverlay(
-                c, dest, unit, "LANTERN SLASH",
-                listOf("Swipe your hands through the lanterns.", "Avoid the thunder orbs.", "", START_HINT),
-            )
-            SliceGame.Phase.OVER -> drawOverlay(c, dest, unit, "ROUND OVER", resultLines(game) + listOf("", START_HINT))
+            SliceGame.Phase.READY -> drawOverlay(c, dest, unit, "LANTERN SLASH", READY_LINES)
+            SliceGame.Phase.OVER -> {
+                if (resultsRound != game.round) {
+                    resultsRound = game.round
+                    resultsText = resultLines(game) + listOf("", START_HINT)
+                }
+                drawOverlay(c, dest, unit, "ROUND OVER", resultsText)
+            }
         }
     }
 
@@ -95,10 +106,9 @@ class GameRenderer(private val playerColors: IntArray) {
     private fun drawThunder(c: Canvas, r: Float) {
         stroke.color = Color.rgb(167, 139, 250)
         stroke.strokeWidth = max(2f, r * 0.14f)
-        for (i in 0 until 8) {
-            val a = i * Math.PI / 4
-            val cx = Math.cos(a).toFloat()
-            val cy = Math.sin(a).toFloat()
+        for (i in 0 until SPIKES) {
+            val cx = SPIKE_COS[i]
+            val cy = SPIKE_SIN[i]
             c.drawLine(cx * r * 0.8f, cy * r * 0.8f, cx * r * 1.3f, cy * r * 1.3f, stroke)
         }
         fill.color = Color.rgb(30, 27, 75)
@@ -133,20 +143,35 @@ class GameRenderer(private val playerColors: IntArray) {
         text.textAlign = Paint.Align.CENTER
         text.textSize = unit * 7f
         val secs = kotlin.math.ceil(game.timeLeft.toDouble()).toInt()
-        c.drawText(secs.toString(), dest.centerX(), dest.top + unit * 8f, text)
+        if (secs != timerSecs) {
+            timerSecs = secs
+            timerText = secs.toString()
+        }
+        c.drawText(timerText, dest.centerX(), dest.top + unit * 8f, text)
 
         text.textAlign = Paint.Align.RIGHT
         text.textSize = unit * 4.4f
         var y = dest.top + unit * 6f
         for (p in game.players()) {
-            val mult = SliceGame.multiplier(p.combo)
-            val label = "P${p.slot + 1}  ${p.score}" + if (p.combo >= 2) "   x${p.combo} combo" + (if (mult > 1) " (x$mult)" else "") else ""
+            val label = scoreLabel(p)
             text.color = playerColors[p.slot % playerColors.size]
             c.drawText(label, dest.right - unit * 2f, y, text)
             y += unit * 5.4f
         }
         text.color = Color.WHITE
         text.textAlign = Paint.Align.LEFT
+    }
+
+    private fun scoreLabel(p: SliceGame.PlayerState): String {
+        val slot = p.slot % LABEL_SLOTS
+        val key = p.score.toLong() * 10_000L + p.combo
+        labelText[slot]?.let { if (labelKey[slot] == key) return it }
+        val mult = SliceGame.multiplier(p.combo)
+        val text = "P${p.slot + 1}  ${p.score}" +
+            if (p.combo >= 2) "   x${p.combo} combo" + (if (mult > 1) " (x$mult)" else "") else ""
+        labelKey[slot] = key
+        labelText[slot] = text
+        return text
     }
 
     private fun resultLines(game: SliceGame): List<String> {
@@ -185,11 +210,16 @@ class GameRenderer(private val playerColors: IntArray) {
         Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
 
     companion object {
+        private const val LABEL_SLOTS = 8
+        private const val SPIKES = 8
+        private val SPIKE_COS = FloatArray(SPIKES) { Math.cos(it * Math.PI / 4).toFloat() }
+        private val SPIKE_SIN = FloatArray(SPIKES) { Math.sin(it * Math.PI / 4).toFloat() }
         private const val START_HINT = "Press Cross / A, or click, to start. Options opens the menu."
         private val LANTERN_COLORS = intArrayOf(
             Color.rgb(239, 68, 68),
             Color.rgb(249, 115, 22),
             Color.rgb(45, 212, 191),
         )
+        private val READY_LINES = listOf("Swipe your hands through the lanterns.", "Avoid the thunder orbs.", "", START_HINT)
     }
 }

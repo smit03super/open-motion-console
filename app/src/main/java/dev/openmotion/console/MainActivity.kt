@@ -42,6 +42,7 @@ class MainActivity : ComponentActivity() {
     @Volatile private var trackerConfig: TrackerConfig? = null
     @Volatile private var failedConfig: TrackerConfig? = null
     @Volatile private var processorLabel = "-"
+    private var trackerGeneration = 0
     @Volatile private var lastPose: PoseFrame? = null
     private val cameraFps = RateCounter()
     private val trackingFps = RateCounter()
@@ -127,7 +128,7 @@ class MainActivity : ComponentActivity() {
         lastPose = null
         view.pose = null
         view.statusMessage = "Loading pose model..."
-        trackerConfig = TrackerConfig(model, settings.processor, settings.smoothing, players)
+        trackerConfig = TrackerConfig(model, settings.processor, settings.smoothing, players, ++trackerGeneration)
     }
 
     /** Analysis thread: track the frame, then publish the camera image and pose together. */
@@ -174,8 +175,15 @@ class MainActivity : ComponentActivity() {
         val cam = camera.active
         val model = trackerConfig?.model?.label ?: "-"
         view.hudLines = listOf(
-            String.format(Locale.US, "Camera %.0f fps | Tracking %.0f fps", cameraFps.rate(), trackingFps.rate()),
-            if (f != null) "Prep ${f.prepMs} ms | Inference ${f.inferenceMs} ms | Camera-to-pose ${f.latencyMs} ms" else "Inference -",
+            String.format(
+                Locale.US, "Render %.0f fps | Camera %.0f fps | Tracking %.0f fps",
+                view.renderFps(), cameraFps.rate(), trackingFps.rate(),
+            ),
+            if (f != null) {
+                "Prep ${f.prepMs} ms | Inference ${f.inferenceMs} ms | Camera-to-pose ${f.latencyMs} ms | Pose-to-draw ${view.poseToDrawMs} ms"
+            } else {
+                "Inference -"
+            },
             "$model | $processorLabel | Players ${f?.players?.size ?: 0}/${settings.players} | Smoothing ${onOff(settings.smoothing)}",
             cam?.toString() ?: "Camera -",
             "Start: Cross / click | Menu: Options / Start button",
@@ -223,6 +231,10 @@ class MainActivity : ComponentActivity() {
         MenuEntry({ "Start / restart game" }) {
             closeMenu()
             startGame()
+        },
+        MenuEntry({ "Re-measure tracker speed" }) {
+            TrackerTuning.clear(this)
+            rebuildTracker()
         },
         MenuEntry({ "Share logs" }) { shareText("Open Motion logs", DeviceInfo.summary(this) + "\n\n" + AppLog.dump()) },
         MenuEntry({ "Close menu" }) { closeMenu() },

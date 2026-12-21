@@ -6,6 +6,7 @@ package dev.openmotion.console
  */
 class PlayerSmoother {
     private class Track(val slot: Int, var cx: Float, var cy: Float, var lastSeenNanos: Long) {
+        var matched = false
         val fx = Array(PoseTopology.COUNT) { newFilter(it) }
         val fy = Array(PoseTopology.COUNT) { newFilter(it) }
     }
@@ -14,7 +15,7 @@ class PlayerSmoother {
 
     fun update(raw: List<List<Joint>>, nowNanos: Long, smooth: Boolean): List<PlayerPose> {
         tracks.removeAll { nowNanos - it.lastSeenNanos > TRACK_TIMEOUT_NANOS }
-        val unmatched = tracks.toMutableList()
+        for (t in tracks) t.matched = false
         val out = ArrayList<PlayerPose>(raw.size)
 
         for (joints in raw) {
@@ -22,13 +23,18 @@ class PlayerSmoother {
             val cx = torsoCenterX(joints)
             val cy = torsoCenterY(joints)
 
-            val nearest = unmatched.minByOrNull { dist2(it.cx, it.cy, cx, cy) }
-            val track = if (nearest != null && dist2(nearest.cx, nearest.cy, cx, cy) < MATCH_DIST2) {
-                nearest
-            } else {
-                Track(nextFreeSlot(), cx, cy, nowNanos).also { tracks.add(it) }
+            var nearest: Track? = null
+            var best = MATCH_DIST2
+            for (t in tracks) {
+                if (t.matched) continue
+                val d = dist2(t.cx, t.cy, cx, cy)
+                if (d < best) {
+                    best = d
+                    nearest = t
+                }
             }
-            unmatched.remove(track)
+            val track = nearest ?: Track(nextFreeSlot(), cx, cy, nowNanos).also { tracks.add(it) }
+            track.matched = true
             track.cx = cx
             track.cy = cy
             track.lastSeenNanos = nowNanos
@@ -46,7 +52,8 @@ class PlayerSmoother {
             }
             out.add(PlayerPose(track.slot, result))
         }
-        return out.sortedBy { it.slot }
+        if (out.size > 1) out.sortBy { it.slot }
+        return out
     }
 
     private fun nextFreeSlot(): Int {

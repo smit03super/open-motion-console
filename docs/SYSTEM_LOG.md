@@ -146,3 +146,27 @@ Bitmap input and async hand-off cost too much on the S8's Snapdragon 835.
 - Still no device HUD numbers for builds 4 or 5. Camera-to-pose latency falls back to frame-arrival time
   (excludes camera pipeline) if the sensor clock is not realtime.
 
+---
+
+## 2026-12-21: Efficiency refactor
+
+**Changes**
+- Tracker tuning: on first run per model and app version, CPU is timed at 2, 3 and 4 threads and the GPU once;
+  the fastest is stored (`TrackerTuning`, SharedPreferences) so later launches skip the benchmark. Menu
+  "Re-measure tracker speed" clears it. HUD shows the chosen processor, e.g. "CPU x3 (auto)".
+- `FrameSampler` is now an instance with reused column tables (no per-frame arrays); 8.8 fixed-point blend in Int.
+- Tracker: no per-frame `CropRegion` for the full frame, cached float view of the output buffer, multipose
+  ranking by insertion sort into a fixed array (no list allocations).
+- `PlayerSmoother`: no list copies or sorting for one player.
+- Game: player and hand state in fixed arrays (no boxing, no per-frame sort), sqrt instead of Math.hypot.
+- Renderer: scoreboard, timer and results text cached until their values change; spike trig precomputed;
+  HUD measured only when its lines change; menu row rectangles reused.
+- HUD adds "Pose-to-draw" (landmarks ready -> first frame that draws them) and moves render fps to the
+  activity's 4 Hz HUD update.
+
+**Build**: unit tests pass locally; CI result below once pushed.
+
+**Open issues**
+- Still no device numbers. The real bottleneck on the S8 (inference vs camera conversion vs render) is unknown;
+  the HUD now shows each stage separately so the next report can pinpoint it.
+

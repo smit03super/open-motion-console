@@ -1,6 +1,5 @@
 package dev.openmotion.console
 
-import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -95,12 +94,18 @@ class SliceGame(private val rng: Random = Random.Default) {
         private set
     var paused = false
         private set
+    /** Increments every [start]; lets the renderer cache per-round text. */
+    var round = 0
+        private set
 
     val targets = ArrayList<Target>()
     val halves = ArrayList<Half>()
     val popups = ArrayList<Popup>()
-    private val playerStates = HashMap<Int, PlayerState>()
-    private val hands = HashMap<Int, Hand>()
+    /** Indexed by player slot; [playerList] is the same states in slot order, rebuilt only on join. */
+    private val playerStates = arrayOfNulls<PlayerState>(MAX_SLOTS)
+    private var playerList: List<PlayerState> = emptyList()
+    /** Indexed by slot * 2 + side (0 = left wrist, 1 = right wrist). */
+    private val hands = Array(MAX_SLOTS * 2) { Hand() }
 
     private val cameraMap = CameraMap(0f, 0f, 4f / 3f, 1f)
     private var lastUpdateNanos = 0L
@@ -108,20 +113,22 @@ class SliceGame(private val rng: Random = Random.Default) {
     private var spawnTimer = 0f
 
     /** Players seen this round, ordered by slot. */
-    fun players(): List<PlayerState> = playerStates.values.sortedBy { it.slot }
+    fun players(): List<PlayerState> = playerList
 
     @Synchronized
     fun start(roundSeconds: Int) {
         this.roundSeconds = roundSeconds
         timeLeft = roundSeconds.toFloat()
         phase = Phase.PLAYING
+        round++
         paused = false
         flash = 0f
         spawnTimer = FIRST_SPAWN_DELAY
         targets.clear()
         halves.clear()
         popups.clear()
-        playerStates.clear()
+        playerStates.fill(null)
+        playerList = emptyList()
         lastFrame?.players?.forEach { playerState(it.slot) }
     }
 
@@ -149,17 +156,21 @@ class SliceGame(private val rng: Random = Random.Default) {
             if (timeLeft <= 0f) finish() else spawn(dt)
         }
         stepPhysics(dt)
-        hands.values.forEach { h ->
+        for (h in hands) {
             while (h.trail.isNotEmpty() && nowNanos - h.trail.first().nanos > TRAIL_NANOS) h.trail.removeFirst()
         }
     }
 
     /** Visits every wrist trail that still has something to draw. */
     fun forEachTrail(block: (slot: Int, points: List<TrailPoint>) -> Unit) {
-        for ((key, hand) in hands) if (hand.trail.size >= 2) block(key / 2, hand.trail)
+        for (i in hands.indices) if (hands[i].trail.size >= 2) block(i / 2, hands[i].trail)
     }
 
-    private fun playerState(slot: Int) = playerStates.getOrPut(slot) { PlayerState(slot) }
+    private fun playerState(slot: Int): PlayerState =
+        playerStates[slot] ?: PlayerState(slot).also {
+            playerStates[slot] = it
+            playerList = playerStates.filterNotNull()
+        }
 
     private fun finish() {
         timeLeft = 0f
@@ -172,10 +183,11 @@ class SliceGame(private val rng: Random = Random.Default) {
     private fun ingest(frame: PoseFrame) {
         val stamp = frame.timestampNanos
         for (p in frame.players) {
+            if (p.slot !in 0 until MAX_SLOTS) continue
             if (phase == Phase.PLAYING) playerState(p.slot)
             for (side in 0..1) {
                 val joint = p.joints[if (side == 0) PoseTopology.LEFT_WRIST else PoseTopology.RIGHT_WRIST]
-                val hand = hands.getOrPut(p.slot * 2 + side) { Hand() }
+                val hand = hands[p.slot * 2 + side]
                 if (joint.visibility < MIN_VISIBILITY) {
                     hand.valid = false
                     continue
@@ -185,7 +197,7 @@ class SliceGame(private val rng: Random = Random.Default) {
                 if (hand.valid) {
                     val segDt = (stamp - hand.nanos) / 1e9f
                     if (segDt > MIN_SEG_DT && segDt <= MAX_SEG_DT) {
-                        val len = hypot(x - hand.x, y - hand.y)
+                        val len = length(x - hand.x, y - hand.y)
                         if (len / segDt >= MIN_SWIPE_SPEED) {
                             if (hand.trail.isEmpty() || stamp - hand.trail.last().nanos > TRAIL_NANOS / 2) {
                                 hand.trail.addLast(TrailPoint(hand.x, hand.y, hand.nanos))
@@ -207,7 +219,7 @@ class SliceGame(private val rng: Random = Random.Default) {
         val ps = playerState(slot)
         val dx = x1 - x0
         val dy = y1 - y0
-        val len = max(hypot(dx, dy), 1e-4f)
+        val len = max(length(dx, dy), 1e-4f)
         var multi = 0
         val it = targets.iterator()
         while (it.hasNext()) {
@@ -261,7 +273,7 @@ class SliceGame(private val rng: Random = Random.Default) {
         spawnTimer -= dt
         if (spawnTimer > 0f) return
         val progress = (1f - timeLeft / roundSeconds).coerceIn(0f, 1f)
-        val crowd = 1f + 0.5f * (max(playerStates.size, 1) - 1)
+        val crowd = 1f + 0.5f * (max(playerList.size, 1) - 1)
         spawnTimer = lerp(SPAWN_INTERVAL_START, SPAWN_INTERVAL_END, progress) / crowd
         val count = 1 + rng.nextInt(1 + (progress * 2.5f).toInt())
         val thunderChance = THUNDER_BASE + THUNDER_RAMP * progress
@@ -344,6 +356,12 @@ class SliceGame(private val rng: Random = Random.Default) {
         private const val MIN_SEG_DT = 0.001f
         private const val MAX_SEG_DT = 0.2f
 
+        /** Plain sqrt: Math.hypot's overflow guarding is slow and unnecessary at these magnitudes. */
+        private fun length(dx: Float, dy: Float) = sqrt(dx * dx + dy * dy)
+
+        /** Player slots the game tracks; slots above this are ignored. */
+        private const val MAX_SLOTS = 8
+
         private fun lerp(a: Float, b: Float, t: Float) = a + (b - a) * t
 
         /** Distance from point (px, py) to the segment (x0, y0)-(x1, y1). */
@@ -352,7 +370,7 @@ class SliceGame(private val rng: Random = Random.Default) {
             val dy = y1 - y0
             val len2 = dx * dx + dy * dy
             val t = if (len2 < 1e-9f) 0f else (((px - x0) * dx + (py - y0) * dy) / len2).coerceIn(0f, 1f)
-            return hypot(px - (x0 + t * dx), py - (y0 + t * dy))
+            return length(px - (x0 + t * dx), py - (y0 + t * dy))
         }
     }
 }
