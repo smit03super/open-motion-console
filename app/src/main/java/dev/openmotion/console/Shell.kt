@@ -4,7 +4,6 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.RectF
 import android.os.Handler
-import android.os.SystemClock
 import dev.openmotion.console.games.Keeper
 import dev.openmotion.console.games.LanternSlash
 import dev.openmotion.console.games.PopPads
@@ -13,49 +12,59 @@ import dev.openmotion.console.games.ShapeShift
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
 /**
- * The console UI: game picker, settings, lasting scoreboard, pause and results screens, and the
- * running game. Fully usable with a controller (d-pad, Cross, Circle, Triangle, Options), a mouse,
- * or a raised hand hovering over a button. Public methods are called from the UI thread (input)
- * and the render thread (frame), serialized by this object's monitor.
+ * The console UI: game picker, player lobby, settings, lasting scoreboard, pause and results
+ * screens, and the running game. Fully usable with a controller, a mouse, or a raised hand held
+ * over a button.
+ *
+ * Every screen registers its buttons as it draws; the d-pad moves focus to the nearest button in
+ * that direction, so no screen needs its own navigation code. Public methods are called from the UI
+ * thread (input) and the render thread (frame), serialized by this object's monitor.
  */
 class Shell(
     private val scoreboard: Scoreboard,
+    private val profiles: Profiles,
     private val audio: Audio,
     private val ui: Handler,
     private val host: Host,
 ) {
     interface Host {
         fun settingsRows(): List<SettingRow>
-        fun roundSeconds(): Int
+        val roundSeconds: Int
+        val beatOffsetMs: Int
+        /** Last lobby choices, remembered between games. */
+        var players: Int
+        var level: MotionGame.Level
+        /** How many people the camera should follow from now on. */
+        fun trackPlayers(count: Int)
     }
 
-    class SettingRow(val label: String, val cycles: Boolean, val action: (direction: Int) -> Unit)
+    class SettingRow(val label: String, val value: String?, val action: (direction: Int) -> Unit)
 
     enum class Action { UP, DOWN, LEFT, RIGHT, CONFIRM, BACK, MENU, ALT }
 
-    private enum class Screen { HOME, SETTINGS, SCORES, GAME }
+    private enum class Screen { HOME, LOBBY, RENAME, SETTINGS, SCORES, GAME }
 
     val games: List<MotionGame> = listOf(PulseBlades(), LanternSlash(), Keeper(), PopPads(), ShapeShift())
         .onEach { it.audio = audio }
 
     private var screen = Screen.HOME
-    private var homeFocus = 0
-    private var settingsFocus = 0
+    private var screenSince = 0L
+    private var focus = 0
+    private var gameIndex = 0
     private var settingsFromPause = false
-    private var scoresTab = 0
     private var game: MotionGame? = null
     private var pauseOpen = false
-    private var pauseFocus = 0
-    private var resultsFocus = 0
-    private var resultsRound = -1
+    private var renameSlot = 0
+    private var renameText = ""
     private var resultsGame: MotionGame? = null
+    private var resultsRound = -1
     private var resultRanks: List<Int> = emptyList()
     private var resultEntries: List<Scoreboard.Entry> = emptyList()
-    private var settingRows: List<SettingRow> = emptyList()
 
-    /** Buttons laid out by the last drawn frame, for mouse clicks and hand hovering. */
+    /** Buttons laid out by the last drawn frame, for focus, mouse clicks and hand hovering. */
     private class Button(val rect: RectF = RectF(), var id: Int = 0)
     private val buttons = ArrayList<Button>()
     private var buttonCount = 0
@@ -63,27 +72,54 @@ class Shell(
     // Hand hover (dwell to press).
     private var hoverId = NO_BUTTON
     private var hoverStartNanos = 0L
-    private var hoverCooldownUntil = 0L
+    private var hoverSeenNanos = 0L
+    private var hoverBlockedUntil = 0L
+    private var hoverProgress = 0f
     private val cursorX = FloatArray(MotionGame.MAX_SLOTS * 2)
     private val cursorY = FloatArray(MotionGame.MAX_SLOTS * 2)
+    private val cursorSlot = IntArray(MotionGame.MAX_SLOTS * 2)
     private var cursorCount = 0
-    private var hoverProgress = 0f
 
+    /** Eased 0..1 focus amount per game card. */
+    private val cardGlow = FloatArray(games.size)
     private val dateFormat = SimpleDateFormat("MMM d", Locale.US)
     private var w = 1f
     private var h = 1f
+    private var now = 0L
+    private var lastFrameNanos = 0L
 
-    val inGame: Boolean @Synchronized get() = screen == Screen.GAME && game?.phase != MotionGame.Phase.OVER && !pauseOpen
+    /** A round is on screen without a menu over it. */
+    val inGame: Boolean @Synchronized get() = screen == Screen.GAME && game?.phase in ACTIVE && !pauseOpen
+
+    /** The performance stats belong over games and settings, not over the menus. */
+    val showsStats: Boolean @Synchronized get() = inGame || screen == Screen.SETTINGS
+
+    private val overlayOpen: Boolean get() = pauseOpen || game?.phase == MotionGame.Phase.OVER
 
     // ---- Input ----
 
     @Synchronized
     fun onAction(a: Action) {
-        when (screen) {
-            Screen.HOME -> homeAction(a)
-            Screen.SETTINGS -> settingsAction(a)
-            Screen.SCORES -> scoresAction(a)
-            Screen.GAME -> gameAction(a)
+        when (a) {
+            Action.UP -> moveFocus(0, -1)
+            Action.DOWN -> moveFocus(0, 1)
+            Action.LEFT -> sideways(-1)
+            Action.RIGHT -> sideways(1)
+            Action.CONFIRM -> if (screen != Screen.GAME || overlayOpen) press(focus)
+            Action.BACK -> back()
+            Action.MENU -> when {
+                screen == Screen.HOME -> press(ID_SETTINGS)
+                screen == Screen.LOBBY -> press(ID_START)
+                screen == Screen.RENAME -> press(ID_RENAME_OK)
+                screen == Screen.GAME && game?.phase == MotionGame.Phase.OVER -> Unit
+                else -> back()
+            }
+            Action.ALT -> when (screen) {
+                Screen.HOME -> press(ID_SCORES)
+                Screen.RENAME -> press(ID_RENAME_DELETE)
+                Screen.SCORES -> back()
+                else -> Unit
+            }
         }
     }
 
@@ -91,94 +127,101 @@ class Shell(
     @Synchronized
     fun onClick(x: Float, y: Float) {
         for (i in 0 until buttonCount) {
-            val b = buttons[i]
-            if (b.rect.contains(x, y)) {
-                press(b.id)
+            if (buttons[i].rect.contains(x, y)) {
+                press(buttons[i].id)
                 return
             }
         }
-        if (screen == Screen.GAME && game?.phase == MotionGame.Phase.PLAYING && !pauseOpen) openPause()
+        if (inGame) openPause()
     }
 
     /** Pause when the app loses focus. */
     @Synchronized
     fun onBackgrounded() {
-        if (screen == Screen.GAME && game?.phase in ACTIVE && !pauseOpen) openPause()
+        if (inGame) openPause()
     }
 
-    private fun homeAction(a: Action) {
-        when (a) {
-            Action.LEFT -> moveHome(-1)
-            Action.RIGHT -> moveHome(1)
-            Action.UP -> if (homeFocus < games.size) setHomeFocus(ID_SCORES)
-            Action.DOWN -> if (homeFocus >= games.size) setHomeFocus(0)
-            Action.CONFIRM -> press(if (homeFocus < games.size) homeFocus else homeFocus)
-            Action.ALT -> press(ID_SCORES)
-            Action.MENU -> press(ID_SETTINGS)
-            Action.BACK -> Unit
+    /** Stops any running round and its music for good. */
+    @Synchronized
+    fun release() = leaveGame()
+
+    private fun back() {
+        when (screen) {
+            Screen.HOME -> Unit
+            Screen.LOBBY -> goHome()
+            Screen.RENAME -> { show(Screen.LOBBY, ID_NAME + renameSlot); audio.play(Audio.Sfx.BACK) }
+            Screen.SETTINGS, Screen.SCORES -> press(ID_BACK)
+            Screen.GAME -> when {
+                game?.phase == MotionGame.Phase.OVER -> goHome()
+                pauseOpen -> press(ID_RESUME)
+                else -> openPause()
+            }
         }
     }
 
-    private fun moveHome(d: Int) {
-        if (homeFocus >= games.size) {
-            setHomeFocus(if (homeFocus == ID_SCORES) ID_SETTINGS else ID_SCORES)
-        } else {
-            setHomeFocus((homeFocus + d).mod(games.size))
-        }
-    }
-
-    private fun setHomeFocus(f: Int) {
-        if (f != homeFocus) audio.play(Audio.Sfx.SELECT)
-        homeFocus = f
-    }
-
-    private fun settingsAction(a: Action) {
-        val rows = host.settingsRows()
-        val count = rows.size + 1
-        when (a) {
-            Action.UP -> { settingsFocus = (settingsFocus - 1).mod(count); audio.play(Audio.Sfx.SELECT) }
-            Action.DOWN -> { settingsFocus = (settingsFocus + 1).mod(count); audio.play(Audio.Sfx.SELECT) }
-            Action.LEFT -> rows.getOrNull(settingsFocus)?.takeIf { it.cycles }?.action?.invoke(-1)
-            Action.RIGHT -> rows.getOrNull(settingsFocus)?.takeIf { it.cycles }?.action?.invoke(1)
-            Action.CONFIRM -> press(if (settingsFocus < rows.size) settingsFocus else ID_BACK)
-            Action.BACK, Action.MENU -> press(ID_BACK)
-            Action.ALT -> Unit
-        }
-    }
-
-    private fun scoresAction(a: Action) {
-        when (a) {
-            Action.LEFT -> { scoresTab = (scoresTab - 1).mod(games.size); audio.play(Audio.Sfx.SELECT) }
-            Action.RIGHT -> { scoresTab = (scoresTab + 1).mod(games.size); audio.play(Audio.Sfx.SELECT) }
-            Action.BACK, Action.ALT, Action.MENU, Action.CONFIRM -> press(ID_BACK)
-            else -> Unit
-        }
-    }
-
-    private fun gameAction(a: Action) {
-        val g = game ?: return
+    /** Left and right change values on rows that have them, and move focus everywhere else. */
+    private fun sideways(d: Int) {
         when {
-            g.phase == MotionGame.Phase.OVER -> when (a) {
-                Action.LEFT, Action.UP -> { resultsFocus = 0; audio.play(Audio.Sfx.SELECT) }
-                Action.RIGHT, Action.DOWN -> { resultsFocus = 1; audio.play(Audio.Sfx.SELECT) }
-                Action.CONFIRM -> press(ID_RESULT_BASE + resultsFocus)
-                Action.BACK -> press(ID_RESULT_BASE + 1)
-                else -> Unit
+            screen == Screen.SETTINGS -> host.settingsRows().getOrNull(focus)?.takeIf { it.value != null }?.let {
+                it.action(d)
+                audio.play(Audio.Sfx.SELECT)
             }
-            pauseOpen -> when (a) {
-                Action.UP -> { pauseFocus = (pauseFocus - 1).mod(PAUSE_ITEMS.size); audio.play(Audio.Sfx.SELECT) }
-                Action.DOWN -> { pauseFocus = (pauseFocus + 1).mod(PAUSE_ITEMS.size); audio.play(Audio.Sfx.SELECT) }
-                Action.CONFIRM -> press(ID_PAUSE_BASE + pauseFocus)
-                Action.BACK, Action.MENU -> press(ID_PAUSE_BASE)
-                else -> Unit
+            screen == Screen.SCORES -> {
+                gameIndex = (gameIndex + d).mod(games.size)
+                audio.play(Audio.Sfx.SELECT)
             }
-            else -> if (a == Action.MENU || a == Action.BACK) openPause()
+            else -> moveFocus(d, 0)
         }
+    }
+
+    /** Moves focus to the closest button in direction (dx, dy), preferring ones straight ahead. */
+    private fun moveFocus(dx: Int, dy: Int) {
+        if (buttonCount == 0) return
+        var from: Button? = null
+        for (i in 0 until buttonCount) if (buttons[i].id == focus) from = buttons[i]
+        if (from == null) {
+            focus = buttons[0].id
+            return
+        }
+        var best: Button? = null
+        var bestCost = Float.MAX_VALUE
+        for (i in 0 until buttonCount) {
+            val b = buttons[i]
+            val x = b.rect.centerX() - from.rect.centerX()
+            val y = b.rect.centerY() - from.rect.centerY()
+            val ahead = x * dx + y * dy
+            if (ahead < h * 0.01f) continue
+            val aside = if (dx != 0) abs(y) else abs(x)
+            // Left and right stay in the row.
+            if (dx != 0 && aside > (b.rect.height() + from.rect.height()) / 2f) continue
+            val cost = ahead + aside * 0.5f
+            if (cost < bestCost) {
+                bestCost = cost
+                best = b
+            }
+        }
+        if (best != null) {
+            focus = best.id
+            audio.play(Audio.Sfx.SELECT)
+        }
+    }
+
+    private fun show(s: Screen, focus: Int) {
+        screen = s
+        this.focus = focus
+        screenSince = now
+        blockHover()
+    }
+
+    private fun blockHover() {
+        hoverId = NO_BUTTON
+        hoverBlockedUntil = now + HOVER_COOLDOWN_NANOS
     }
 
     private fun openPause() {
         pauseOpen = true
-        pauseFocus = 0
+        focus = ID_RESUME
+        blockHover()
         game?.setPaused(true)
         audio.play(Audio.Sfx.BACK)
     }
@@ -186,105 +229,176 @@ class Shell(
     private fun press(id: Int) {
         when (screen) {
             Screen.HOME -> when (id) {
-                in games.indices -> startGame(games[id])
-                ID_SCORES -> { scoresTab = homeFocus.coerceIn(0, games.size - 1); screen = Screen.SCORES; audio.play(Audio.Sfx.SELECT) }
+                in games.indices -> openLobby(id)
+                ID_SCORES -> {
+                    if (focus in games.indices) gameIndex = focus
+                    show(Screen.SCORES, ID_BACK)
+                    audio.play(Audio.Sfx.SELECT)
+                }
                 ID_SETTINGS -> openSettings(fromPause = false)
             }
+            Screen.LOBBY -> lobbyPress(id)
+            Screen.RENAME -> renamePress(id)
             Screen.SETTINGS -> {
                 val rows = host.settingsRows()
                 if (id in rows.indices) {
-                    settingsFocus = id
+                    focus = id
                     rows[id].action(1)
                     audio.play(Audio.Sfx.SELECT)
                 } else if (id == ID_BACK) {
                     audio.play(Audio.Sfx.BACK)
-                    screen = if (settingsFromPause) Screen.GAME else Screen.HOME
+                    if (settingsFromPause) show(Screen.GAME, ID_RESUME) else show(Screen.HOME, ID_SETTINGS)
                 }
             }
             Screen.SCORES -> when (id) {
-                ID_BACK -> { screen = Screen.HOME; audio.play(Audio.Sfx.BACK) }
-                in ID_TAB_BASE until ID_TAB_BASE + games.size -> scoresTab = id - ID_TAB_BASE
+                ID_BACK -> { show(Screen.HOME, gameIndex); audio.play(Audio.Sfx.BACK) }
+                in ID_TAB until ID_TAB + games.size -> { gameIndex = id - ID_TAB; audio.play(Audio.Sfx.SELECT) }
             }
             Screen.GAME -> {
                 val g = game ?: return
                 when (id) {
-                    ID_PAUSE_BASE -> { pauseOpen = false; g.setPaused(false) }
-                    ID_PAUSE_BASE + 1 -> { pauseOpen = false; g.abandon(); startGame(g) }
-                    ID_PAUSE_BASE + 2 -> openSettings(fromPause = true)
-                    ID_PAUSE_BASE + 3 -> quitToHome()
-                    ID_RESULT_BASE -> startGame(g)
-                    ID_RESULT_BASE + 1 -> quitToHome()
+                    ID_RESUME -> { pauseOpen = false; g.setPaused(false); audio.play(Audio.Sfx.SELECT) }
+                    ID_RESTART -> startGame()
+                    ID_LOBBY -> openLobby(games.indexOf(g))
+                    ID_PAUSE_SETTINGS -> openSettings(fromPause = true)
+                    ID_QUIT -> goHome()
                 }
             }
         }
     }
 
+    private fun lobbyPress(id: Int) {
+        when (id) {
+            ID_COUNT + 1, ID_COUNT + 2 -> {
+                focus = id
+                host.players = id - ID_COUNT
+                host.trackPlayers(host.players)
+            }
+            in ID_LEVEL until ID_LEVEL + LEVELS.size -> { focus = id; host.level = LEVELS[id - ID_LEVEL] }
+            in ID_PREV until ID_PREV + MotionGame.MAX_SLOTS -> { focus = id; profiles.cycle(id - ID_PREV, -1) }
+            in ID_NEXT until ID_NEXT + MotionGame.MAX_SLOTS -> { focus = id; profiles.cycle(id - ID_NEXT, 1) }
+            in ID_NAME until ID_NAME + MotionGame.MAX_SLOTS -> {
+                renameSlot = id - ID_NAME
+                renameText = ""
+                show(Screen.RENAME, ID_LETTER)
+            }
+            ID_START -> { startGame(); return }
+            ID_BACK -> { goHome(); return }
+            else -> return
+        }
+        audio.play(Audio.Sfx.SELECT)
+    }
+
+    private fun renamePress(id: Int) {
+        when (id) {
+            in ID_LETTER until ID_LETTER + 26 -> {
+                focus = id
+                // First letter capital, the rest small.
+                val c = 'A' + (id - ID_LETTER)
+                if (renameText.length < Profiles.MAX_NAME) renameText += if (renameText.isEmpty()) c else c.lowercaseChar()
+            }
+            ID_RENAME_DELETE -> renameText = renameText.dropLast(1)
+            ID_RENAME_OK -> {
+                if (renameText.isNotEmpty()) profiles.rename(renameSlot, renameText)
+                show(Screen.LOBBY, ID_NAME + renameSlot)
+            }
+            else -> return
+        }
+        audio.play(Audio.Sfx.SELECT)
+    }
+
     private fun openSettings(fromPause: Boolean) {
         settingsFromPause = fromPause
-        settingsFocus = 0
-        screen = Screen.SETTINGS
+        show(Screen.SETTINGS, 0)
         audio.play(Audio.Sfx.SELECT)
     }
 
-    private fun startGame(g: MotionGame) {
-        game?.takeIf { it !== g }?.abandon()
+    private fun openLobby(index: Int) {
+        leaveGame()
+        gameIndex = index
+        host.trackPlayers(host.players)
+        show(Screen.LOBBY, ID_START)
+        audio.play(Audio.Sfx.SELECT)
+    }
+
+    private fun startGame() {
+        leaveGame()
+        val g = games[gameIndex]
+        val count = host.players
+        host.trackPlayers(count)
+        g.start(MotionGame.Setup(host.roundSeconds, List(count) { profiles.name(it) }, host.level, host.beatOffsetMs))
         game = g
-        pauseOpen = false
-        resultsFocus = 0
-        g.start(host.roundSeconds())
-        screen = Screen.GAME
+        show(Screen.GAME, ID_RESTART)
         audio.play(Audio.Sfx.SELECT)
     }
 
-    private fun quitToHome() {
+    private fun leaveGame() {
         game?.abandon()
-        game?.setPaused(false)
+        game = null
         pauseOpen = false
-        homeFocus = games.indexOf(game).coerceAtLeast(0)
-        screen = Screen.HOME
+    }
+
+    /** Menus follow one person: whoever is in view can point, at full tracking speed. */
+    private fun goHome() {
+        leaveGame()
+        host.trackPlayers(1)
+        show(Screen.HOME, gameIndex)
         audio.play(Audio.Sfx.BACK)
     }
 
     // ---- Frame ----
 
-    /** Render thread: update the running game and draw the current screen. */
+    /** Render thread: update the running game and draw the current screen at time [now]. */
     @Synchronized
-    fun frame(c: Canvas, art: Art, width: Float, height: Float, pose: PoseFrame?, map: CameraMap) {
+    fun frame(c: Canvas, art: Art, width: Float, height: Float, now: Long, pose: PoseFrame?, map: CameraMap) {
         w = width
         h = height
+        this.now = now
+        val dt = ((now - lastFrameNanos) / 1e9f).coerceIn(0f, 0.05f)
+        lastFrameNanos = now
         buttonCount = 0
-        val now = SystemClock.elapsedRealtimeNanos()
-        val g = game
-        if (screen == Screen.GAME && g != null) {
-            g.update(now, pose, w / h, map)
-            g.draw(c, art, 0f, 0f, h)
-            if (g.phase == MotionGame.Phase.OVER) {
-                submitResults(g)
-                drawResults(c, art, g)
-            } else if (pauseOpen) {
-                drawPause(c, art)
-            }
-        } else if (screen == Screen.GAME) {
-            screen = Screen.HOME
-        }
         when (screen) {
-            Screen.HOME -> drawHome(c, art, now)
+            Screen.HOME -> drawHome(c, art, dt)
+            Screen.LOBBY -> drawLobby(c, art, pose)
+            Screen.RENAME -> drawRename(c, art)
             Screen.SETTINGS -> drawSettings(c, art)
             Screen.SCORES -> drawScores(c, art)
-            Screen.GAME -> Unit
+            Screen.GAME -> game?.let { g ->
+                g.update(now, pose, w / h, map)
+                if (g.phase != MotionGame.Phase.OVER) g.draw(c, art, 0f, 0f, h)
+                if (g.phase == MotionGame.Phase.OVER) {
+                    submitResults(g)
+                    drawResults(c, art, g)
+                } else if (pauseOpen) {
+                    drawPause(c, art)
+                }
+            }
         }
-        val interactive = screen != Screen.GAME || pauseOpen || g?.phase == MotionGame.Phase.OVER
-        if (interactive) updateHover(c, art, now, pose, map) else hoverId = NO_BUTTON
+        if (screen != Screen.GAME || overlayOpen) updateHover(c, art, pose, map) else hoverId = NO_BUTTON
+
+        // Each new screen fades in from dark.
+        val age = (now - screenSince) / 1e9f
+        if (screen != Screen.GAME && age < FADE_S) {
+            art.fill.color = Color.argb((200 * (1f - age / FADE_S)).toInt().coerceIn(0, 255), 5, 6, 20)
+            c.drawRect(0f, 0f, w, h, art.fill)
+        }
     }
 
     private fun submitResults(g: MotionGame) {
         if (resultsGame === g && resultsRound == g.round) return
         resultsGame = g
         resultsRound = g.round
-        val now = System.currentTimeMillis()
-        resultEntries = g.players.map { Scoreboard.Entry(it.score, now, it.slot, g.resultDetail(it)) }
-        resultRanks = if (resultEntries.isEmpty()) emptyList() else scoreboard.submit(g.id, resultEntries)
+        focus = ID_RESTART
+        blockHover()
+        val time = System.currentTimeMillis()
+        resultEntries = g.players.map { Scoreboard.Entry(it.score, time, it.slot, g.resultDetail(it), it.name) }
+        // A round nobody scored in is not a high score.
+        val scored = resultEntries.filter { it.score > 0 }
+        val ranks = if (scored.isEmpty()) emptyList() else scoreboard.submit(g.id, scored)
+        resultRanks = resultEntries.map { e -> scored.indexOfFirst { it === e }.let { if (it < 0) -1 else ranks[it] } }
     }
+
+    // ---- Shared widgets ----
 
     private fun button(id: Int, l: Float, t: Float, r: Float, b: Float): RectF {
         if (buttonCount == buttons.size) buttons.add(Button())
@@ -294,90 +408,178 @@ class Shell(
         return btn.rect
     }
 
-    private fun focusedOrHovered(id: Int, focused: Boolean) = focused || hoverId == id
+    private fun lit(id: Int) = focus == id || hoverId == id
+
+    /** A text button. [chosen] marks the current value among options; focus adds the outline. */
+    private fun textButton(c: Canvas, art: Art, id: Int, label: String, l: Float, t: Float, r: Float, b: Float, chosen: Boolean = false, primary: Boolean = false) {
+        val u = art.unit
+        val rect = button(id, l, t, r, b)
+        val on = lit(id)
+        val filled = chosen || primary || on
+        val radius = minOf(u * 2f, rect.height() / 2f)
+        art.panel(c, rect.left, rect.top, rect.right, rect.bottom, if (chosen || primary) Art.ACCENT else if (on) Art.FOCUS else Art.PANEL_LIGHT, radius)
+        if (on) art.outline(c, rect.left - u * 0.6f, rect.top - u * 0.6f, rect.right + u * 0.6f, rect.bottom + u * 0.6f, Color.WHITE, u * 0.5f, radius + u * 0.6f)
+        val size = art.fit(label, rect.width() - u * 3f, minOf(u * 3.6f, rect.height() * 0.45f))
+        art.center(c, label, rect.centerX(), rect.centerY() + size * 0.36f, size, if (filled && (chosen || primary)) INK else Color.WHITE)
+        dwell(c, art, id, rect.right - u * 1.2f, rect.top + u * 1.2f)
+    }
+
+    /** Progress of a hand held over button [id]. */
+    private fun dwell(c: Canvas, art: Art, id: Int, x: Float, y: Float) {
+        if (hoverId != id) return
+        val u = art.unit
+        art.fill.color = INK
+        c.drawCircle(x, y, u * 2.6f, art.fill)
+        art.progressRing(c, x, y, u * 1.9f, hoverProgress, Art.GOOD, u * 0.8f)
+    }
+
+    private fun backdrop(c: Canvas, art: Art, tint: Int, alpha: Int) {
+        art.gradient(c, 0f, 0f, w, h, Art.withAlpha(NIGHT, alpha), Art.withAlpha(Art.mix(NIGHT, tint, 0.28f), alpha), 0f)
+    }
+
+    private fun hint(c: Canvas, art: Art, text: String) {
+        val u = art.unit
+        art.center(c, text, w / 2f, h - u * 3.5f, art.fit(text, w * 0.92f, u * 2.6f, bold = false), Art.MUTED, bold = false)
+    }
 
     // ---- Home ----
 
-    private fun drawHome(c: Canvas, art: Art, now: Long) {
+    private fun drawHome(c: Canvas, art: Art, dt: Float) {
         val u = art.unit
-        art.fill.color = Color.argb(120, 5, 6, 20)
-        c.drawRect(0f, 0f, w, h, art.fill)
-        art.left(c, "OPEN MOTION", u * 4f, u * 11f, u * 7.5f, Art.ACCENT)
-        art.left(c, "Move to play. No accounts, no subscriptions.", u * 4.2f, u * 16f, u * 2.8f, Art.MUTED, bold = false)
-
-        pill(c, art, ID_SCORES, "Scores  \u25B3", w - u * 52f, u * 5f, u * 22f, homeFocus == ID_SCORES)
-        pill(c, art, ID_SETTINGS, "Settings  \u2630", w - u * 27f, u * 5f, u * 23f, homeFocus == ID_SETTINGS)
+        val current = games[(if (focus in games.indices) focus else gameIndex)]
+        backdrop(c, art, current.theme, 225)
+        art.left(c, "OPEN MOTION", u * 5f, u * 12f, u * 7f, Color.WHITE)
+        art.left(c, "Pick a game", u * 5.2f, u * 17.5f, u * 3.2f, Art.MUTED, bold = false)
+        textButton(c, art, ID_SCORES, "Scores  \u25B3", w - u * 55f, u * 6f, w - u * 32f, u * 14f)
+        textButton(c, art, ID_SETTINGS, "Settings  \u2630", w - u * 29f, u * 6f, w - u * 5f, u * 14f)
 
         val n = games.size
-        val gapX = u * 2f
-        val cw = minOf((w - u * 8f - gapX * (n - 1)) / n, u * 44f)
-        val ch = minOf(cw * 1.5f, u * 62f)
-        val total = cw * n + gapX * (n - 1)
-        var x = (w - total) / 2f
-        val top = u * 24f
-        val t = now / 1e9f
+        val gap = u * 3f
+        val cw = minOf((w - u * 10f - gap * (n - 1)) / n, u * 42f)
+        val ch = minOf(cw * 1.75f, u * 58f)
+        var x = (w - cw * n - gap * (n - 1)) / 2f
+        val top = u * 27f
         for (i in 0 until n) {
             val g = games[i]
-            val focused = focusedOrHovered(i, homeFocus == i)
-            val grow = if (focused) u * 1.2f else 0f
-            val r = button(i, x - grow, top - grow, x + cw + grow, top + ch + grow)
-            art.panel(c, r.left, r.top, r.right, r.bottom, if (focused) Art.PANEL_LIGHT else Art.PANEL)
-            if (focused) art.outline(c, r.left, r.top, r.right, r.bottom, Art.ACCENT, u * 0.6f)
-            g.drawIcon(c, art, r.centerX(), r.top + cw * 0.5f, cw * 0.7f, if (focused) t else 0f)
-            var y = r.top + cw * 1.0f
-            art.center(c, g.title, r.centerX(), y, fit(art, g.title, cw * 0.9f, u * 4f), Color.WHITE)
-            y += u * 4.2f
-            art.center(c, g.tagline, r.centerX(), y, fit(art, g.tagline, cw * 0.9f, u * 2.4f, bold = false), Art.MUTED, bold = false)
-            val best = scoreboard.best(g.id)
-            y = r.bottom - u * 3f
-            art.center(c, if (best > 0) "Best $best" else "No score yet", r.centerX(), y, u * 3f, if (best > 0) Art.ACCENT else Art.MUTED)
-            if (focused && hoverId == i) art.progressRing(c, r.right - u * 4f, r.top + u * 4f, u * 2.2f, hoverProgress, Art.ACCENT, u * 0.6f)
-            x += cw + gapX
+            cardGlow[i] += ((if (lit(i)) 1f else 0f) - cardGlow[i]) * (dt * 14f).coerceAtMost(1f)
+            val k = cardGlow[i]
+            val r = button(i, x, top, x + cw, top + ch)
+            val grow = u * 1.6f * k
+            val l = r.left - grow
+            val t = r.top - grow
+            val rt = r.right + grow
+            val b = r.bottom + grow
+            art.gradient(c, l, t, rt, b, Art.mix(NIGHT, g.theme, 0.55f), Art.mix(NIGHT, g.theme, 0.12f), u * 3f)
+            if (k > 0.02f) art.outline(c, l, t, rt, b, Art.withAlpha(Color.WHITE, (255 * k).toInt()), u * 0.6f, u * 3f)
+            g.drawIcon(c, art, r.centerX(), t + cw * 0.52f, cw * 0.72f, if (lit(i)) now % ICON_LOOP_NANOS / 1e9f else 0f)
+            art.center(c, g.title, r.centerX(), r.bottom - u * 14.5f, art.fit(g.title, cw * 0.86f, u * 4.2f), Color.WHITE)
+            art.center(c, g.tagline, r.centerX(), r.bottom - u * 10f, art.fit(g.tagline, cw * 0.88f, u * 2.5f, bold = false), Art.SOFT, bold = false)
+            val best = scoreboard.top(g.id).firstOrNull()
+            val line = if (best != null) "${best.name}  ${best.score}" else "No score yet"
+            art.center(c, line, r.centerX(), r.bottom - u * 4f, art.fit(line, cw * 0.86f, u * 3f), if (best != null) Art.ACCENT else Art.MUTED)
+            dwell(c, art, i, rt - u * 4f, t + u * 4f)
+            x += cw + gap
         }
-        art.center(c, "\u2190 \u2192 choose    Cross play    \u25B3 scores    Options settings    or raise a hand and hold it on a card",
-            w / 2f, h - u * 4f, fit(art, "\u2190 \u2192 choose    Cross play    \u25B3 scores    Options settings    or raise a hand and hold it on a card", w * 0.92f, u * 2.6f, bold = false),
-            Art.MUTED, bold = false)
+        hint(c, art, "D-pad to choose    \u2715 select    or raise a hand and hold it on a card")
     }
 
-    private fun pill(c: Canvas, art: Art, id: Int, label: String, x: Float, y: Float, width: Float, focused: Boolean) {
+    // ---- Lobby ----
+
+    private fun drawLobby(c: Canvas, art: Art, pose: PoseFrame?) {
         val u = art.unit
-        val on = focusedOrHovered(id, focused)
-        val r = button(id, x, y, x + width, y + u * 7f)
-        art.panel(c, r.left, r.top, r.right, r.bottom, if (on) Art.ACCENT else Art.PANEL, u * 3.5f)
-        art.center(c, label, r.centerX(), r.centerY() + u * 1.2f, u * 3.2f, if (on) Color.BLACK else Color.WHITE)
-        if (hoverId == id) art.progressRing(c, r.right - u * 3.5f, r.centerY(), u * 1.8f, hoverProgress, Color.BLACK, u * 0.5f)
+        val g = games[gameIndex]
+        val count = host.players
+        backdrop(c, art, g.theme, 215)
+        textButton(c, art, ID_BACK, "\u25CB  Back", u * 5f, u * 5f, u * 24f, u * 12f)
+        art.title(c, g.title, w / 2f, u * 12f, u * 7f, g.theme)
+        art.center(c, g.howTo, w / 2f, u * 17.5f, art.fit(g.howTo, w * 0.8f, u * 3f, bold = false), Color.WHITE, bold = false)
+
+        val mid = w / 2f
+        val half = u * 31f
+        textButton(c, art, ID_COUNT + 1, "1 Player", mid - half, u * 22f, mid - u, u * 30f, chosen = count == 1)
+        textButton(c, art, ID_COUNT + 2, "2 Players", mid + u, u * 22f, mid + half, u * 30f, chosen = count == 2)
+
+        // One card per player, on the side of the screen they should stand on.
+        val cw = u * 62f
+        for (slot in 0 until count) {
+            val cx = if (count == 1) mid else mid + (slot - 0.5f) * (cw + u * 5f)
+            drawPlayerCard(c, art, slot, cx, u * 33.5f, cw, pose?.players?.any { it.slot == slot } == true, count)
+        }
+
+        val lw = u * 19.5f
+        for (i in LEVELS.indices) {
+            val l = mid - half + i * (lw + u * 1.75f)
+            textButton(c, art, ID_LEVEL + i, LEVELS[i].label, l, u * 68f, l + lw, u * 75f, chosen = host.level == LEVELS[i])
+        }
+        textButton(c, art, ID_START, "START", mid - half, u * 79f, mid + half, u * 90f, primary = true)
+        hint(c, art, "\u2715 select    \u25CB back    select a name to change it")
     }
 
-    private fun fit(art: Art, s: String, maxW: Float, size: Float, bold: Boolean = true): Float {
-        val wNow = art.measure(s, size, bold)
-        return if (wNow <= maxW) size else size * maxW / wNow
+    private fun drawPlayerCard(c: Canvas, art: Art, slot: Int, cx: Float, top: Float, cw: Float, seen: Boolean, count: Int) {
+        val u = art.unit
+        val color = Art.playerColor(slot)
+        val l = cx - cw / 2f
+        val r = cx + cw / 2f
+        val b = top + u * 31f
+        art.gradient(c, l, top, r, b, Art.mix(NIGHT, color, 0.35f), Art.mix(NIGHT, color, 0.1f), u * 3f)
+        art.outline(c, l, top, r, b, if (seen) Art.GOOD else Art.withAlpha(color, 120), u * 0.5f, u * 3f)
+        art.standIn(c, l + u * 9f, top + u * 15.5f, u * 22f, if (seen) Art.GOOD else Art.withAlpha(color, 150))
+        val tx = l + u * 19f
+        art.left(c, "PLAYER ${slot + 1}", tx, top + u * 6.5f, u * 2.8f, color)
+        val y = top + u * 9f
+        textButton(c, art, ID_PREV + slot, "\u25C0", tx, y, tx + u * 7f, y + u * 9f)
+        textButton(c, art, ID_NAME + slot, profiles.name(slot), tx + u * 8.5f, y, r - u * 11.5f, y + u * 9f)
+        textButton(c, art, ID_NEXT + slot, "\u25B6", r - u * 10f, y, r - u * 3f, y + u * 9f)
+        val status = when {
+            seen -> "Camera sees you"
+            count == 1 -> "Step into view"
+            slot == 0 -> "Stand on the left"
+            else -> "Stand on the right"
+        }
+        art.left(c, status, tx, top + u * 25f, u * 3.2f, if (seen) Art.GOOD else Color.WHITE)
+    }
+
+    private fun drawRename(c: Canvas, art: Art) {
+        val u = art.unit
+        backdrop(c, art, Art.playerColor(renameSlot), 235)
+        art.title(c, "Who is playing?", w / 2f, u * 13f, u * 6f, Color.WHITE)
+        val shown = renameText.ifEmpty { profiles.name(renameSlot) }
+        art.panel(c, w / 2f - u * 35f, u * 18f, w / 2f + u * 35f, u * 30f)
+        art.center(c, shown, w / 2f, u * 26.6f, u * 7f, if (renameText.isEmpty()) Art.MUTED else Art.playerColor(renameSlot))
+        val cell = u * 12f
+        val left = w / 2f - cell * COLUMNS / 2f
+        val top = u * 35f
+        for (i in 0 until 28) {
+            val x = left + (i % COLUMNS) * cell
+            val y = top + (i / COLUMNS) * cell
+            val id = if (i < 26) ID_LETTER + i else if (i == 26) ID_RENAME_DELETE else ID_RENAME_OK
+            textButton(c, art, id, RENAME_KEYS[i], x + u * 0.8f, y + u * 0.8f, x + cell - u * 0.8f, y + cell - u * 0.8f, primary = i == 27)
+        }
+        hint(c, art, "\u2715 type    \u25B3 delete    Options save    \u25CB cancel")
     }
 
     // ---- Settings ----
 
     private fun drawSettings(c: Canvas, art: Art) {
         val u = art.unit
-        dimAll(c, art, 170)
-        settingRows = host.settingsRows()
-        val rows = settingRows
-        val rowH = u * 6.6f
-        val panelW = minOf(w * 0.6f, u * 120f)
-        val panelH = rowH * (rows.size + 1) + u * 14f
-        val l = (w - panelW) / 2f
-        val t = ((h - panelH) / 2f).coerceAtLeast(u * 2f)
-        art.panel(c, l, t, l + panelW, t + panelH)
-        art.left(c, "Settings", l + u * 3f, t + u * 7f, u * 5f, Art.ACCENT)
-        art.right(c, "\u2190 \u2192 change   Circle back", l + panelW - u * 3f, t + u * 6.5f, u * 2.4f, Art.MUTED, bold = false)
-        var y = t + u * 10f
+        backdrop(c, art, Art.FOCUS, 225)
+        val rows = host.settingsRows()
+        val left = w / 2f - minOf(w * 0.36f, u * 64f)
+        val right = w - left
+        art.left(c, "Settings", left, u * 10f, u * 6f, Color.WHITE)
+        val rowH = minOf(u * 6.6f, (h - u * 27f) / (rows.size + 1))
+        var y = u * 14f
         for (i in 0..rows.size) {
-            val id = if (i < rows.size) i else ID_BACK
-            val label = if (i < rows.size) rows[i].label else "Back"
-            val focused = focusedOrHovered(id, settingsFocus == i)
-            val r = button(id, l + u * 2f, y, l + panelW - u * 2f, y + rowH - u * 0.8f)
-            if (focused) art.panel(c, r.left, r.top, r.right, r.bottom, Art.ACCENT, u * 1.2f)
-            art.left(c, label, r.left + u * 2f, r.centerY() + u * 1.2f, u * 3.4f, if (focused) Color.BLACK else Color.WHITE)
-            if (i < rows.size && rows[i].cycles) art.right(c, "\u25C0 \u25B6", r.right - u * 2f, r.centerY() + u * 1.2f, u * 3f, if (focused) Color.BLACK else Art.MUTED)
-            if (hoverId == id) art.progressRing(c, r.right - u * 10f, r.centerY(), u * 1.8f, hoverProgress, Color.BLACK, u * 0.5f)
+            val row = rows.getOrNull(i)
+            val id = if (row != null) i else ID_BACK
+            val r = button(id, left, y, right, y + rowH - u * 0.7f)
+            val on = lit(id)
+            art.panel(c, r.left, r.top, r.right, r.bottom, if (on) Art.FOCUS else Art.PANEL, u * 1.4f)
+            if (on) art.outline(c, r.left, r.top, r.right, r.bottom, Color.WHITE, u * 0.4f, u * 1.4f)
+            val base = r.centerY() + u * 1.15f
+            art.left(c, row?.label ?: "Back", r.left + u * 2.5f, base, u * 3.1f, Color.WHITE)
+            row?.value?.let { art.right(c, if (on) "\u25C0  $it  \u25B6" else it, r.right - u * 2.5f, base, u * 3.1f, if (on) Color.WHITE else Art.ACCENT) }
+            dwell(c, art, id, r.centerX(), r.centerY())
             y += rowH
         }
     }
@@ -386,177 +588,154 @@ class Shell(
 
     private fun drawScores(c: Canvas, art: Art) {
         val u = art.unit
-        dimAll(c, art, 190)
-        art.left(c, "High scores", u * 4f, u * 10f, u * 6f, Art.ACCENT)
-        val back = button(ID_BACK, w - u * 26f, u * 4f, w - u * 4f, u * 11f)
-        val backOn = hoverId == ID_BACK
-        art.panel(c, back.left, back.top, back.right, back.bottom, if (backOn) Art.ACCENT else Art.PANEL, u * 3.5f)
-        art.center(c, "Back  \u25CB", back.centerX(), back.centerY() + u * 1.2f, u * 3.2f, if (backOn) Color.BLACK else Color.WHITE)
-
-        val tabW = (w - u * 8f) / games.size
+        val g = games[gameIndex]
+        backdrop(c, art, g.theme, 230)
+        art.left(c, "High scores", u * 5f, u * 11f, u * 6f, Color.WHITE)
+        textButton(c, art, ID_BACK, "\u25CB  Back", w - u * 25f, u * 5f, w - u * 5f, u * 12f)
+        val tabW = (w - u * 10f) / games.size
         for (i in games.indices) {
-            val l = u * 4f + i * tabW
-            val r = button(ID_TAB_BASE + i, l + u * 0.5f, u * 14f, l + tabW - u * 0.5f, u * 21f)
-            val on = scoresTab == i || hoverId == ID_TAB_BASE + i
-            art.panel(c, r.left, r.top, r.right, r.bottom, if (scoresTab == i) Art.ACCENT else if (on) Art.PANEL_LIGHT else Art.PANEL, u * 1.5f)
-            art.center(c, games[i].title, r.centerX(), r.centerY() + u * 1.2f, fit(art, games[i].title, tabW * 0.85f, u * 3.2f), if (scoresTab == i) Color.BLACK else Color.WHITE)
+            val l = u * 5f + i * tabW
+            textButton(c, art, ID_TAB + i, games[i].title, l + u * 0.6f, u * 16f, l + tabW - u * 0.6f, u * 23f, chosen = i == gameIndex)
         }
-        val g = games[scoresTab]
+        val l = u * 9f
+        val r = w - u * 9f
+        val bottom = h - u * 8f
+        art.panel(c, u * 5f, u * 26f, w - u * 5f, bottom)
         val list = scoreboard.top(g.id)
-        val l = u * 6f
-        val r = w - u * 6f
-        art.panel(c, l - u * 2f, u * 24f, r + u * 2f, h - u * 8f)
-        art.left(c, "${scoreboard.plays(g.id)} rounds played", l, u * 30f, u * 2.8f, Art.MUTED, bold = false)
         if (list.isEmpty()) {
-            art.center(c, "No scores yet. Go set one!", w / 2f, u * 50f, u * 4f, Art.MUTED)
+            art.center(c, "No scores yet. Go set one!", w / 2f, u * 58f, u * 4.4f, Color.WHITE)
+        } else {
+            val plays = scoreboard.plays(g.id)
+            art.left(c, if (plays == 1) "1 round played" else "$plays rounds played", l, u * 31.5f, u * 2.8f, Art.MUTED, bold = false)
         }
-        var y = u * 37f
-        val rowH = minOf(u * 5f, (h - u * 46f) / Scoreboard.KEEP)
+        val rowH = minOf(u * 5.4f, (bottom - u * 36f) / Scoreboard.KEEP)
+        var y = u * 34f + rowH
         list.forEachIndexed { i, e ->
             val color = if (i == 0) Art.ACCENT else Color.WHITE
-            art.left(c, "#${i + 1}", l, y, rowH * 0.7f, color)
-            art.left(c, e.score.toString(), l + u * 10f, y, rowH * 0.7f, color)
-            art.left(c, "P${e.player + 1}", l + u * 30f, y, rowH * 0.6f, Art.playerColor(e.player))
-            art.left(c, dateFormat.format(Date(e.epochMillis)), l + u * 40f, y, rowH * 0.6f, Art.MUTED, bold = false)
-            art.left(c, e.detail, l + u * 58f, y, fit(art, e.detail, r - l - u * 58f, rowH * 0.6f, bold = false), Art.MUTED, bold = false)
+            art.left(c, "${i + 1}", l, y, rowH * 0.68f, color)
+            art.left(c, e.name, l + u * 8f, y, rowH * 0.68f, color)
+            art.right(c, e.score.toString(), l + u * 52f, y, rowH * 0.72f, color)
+            art.left(c, dateFormat.format(Date(e.epochMillis)), l + u * 60f, y, rowH * 0.58f, Art.MUTED, bold = false)
+            val dx = l + u * 76f
+            art.left(c, e.detail, dx, y, art.fit(e.detail, r - dx, rowH * 0.58f, bold = false), Art.MUTED, bold = false)
             y += rowH
         }
-        art.center(c, "\u2190 \u2192 switch game    Circle back", w / 2f, h - u * 3f, u * 2.6f, Art.MUTED, bold = false)
+        hint(c, art, "\u25C0 \u25B6 switch game    \u25CB back")
     }
 
     // ---- Pause and results ----
 
     private fun drawPause(c: Canvas, art: Art) {
         val u = art.unit
-        dimAll(c, art, 150)
-        val panelW = u * 70f
-        val rowH = u * 9f
-        val panelH = rowH * PAUSE_ITEMS.size + u * 16f
-        val l = (w - panelW) / 2f
-        val t = (h - panelH) / 2f
-        art.panel(c, l, t, l + panelW, t + panelH)
-        art.center(c, "Paused", w / 2f, t + u * 9f, u * 6f, Art.ACCENT)
-        var y = t + u * 13f
+        backdrop(c, art, game?.theme ?: Art.FOCUS, 200)
+        art.title(c, "Paused", w / 2f, u * 22f, u * 8f, Color.WHITE)
         for (i in PAUSE_ITEMS.indices) {
-            val id = ID_PAUSE_BASE + i
-            val on = focusedOrHovered(id, pauseFocus == i)
-            val r = button(id, l + u * 4f, y, l + panelW - u * 4f, y + rowH - u * 1.5f)
-            art.panel(c, r.left, r.top, r.right, r.bottom, if (on) Art.ACCENT else Art.PANEL_LIGHT, u * 1.5f)
-            art.center(c, PAUSE_ITEMS[i], r.centerX(), r.centerY() + u * 1.3f, u * 3.6f, if (on) Color.BLACK else Color.WHITE)
-            if (hoverId == id) art.progressRing(c, r.right - u * 4f, r.centerY(), u * 2f, hoverProgress, Color.BLACK, u * 0.5f)
-            y += rowH
+            val y = u * 29f + i * u * 11.5f
+            textButton(c, art, PAUSE_ITEMS[i].first, PAUSE_ITEMS[i].second, w / 2f - u * 32f, y, w / 2f + u * 32f, y + u * 9.5f, primary = i == 0)
         }
     }
 
     private fun drawResults(c: Canvas, art: Art, g: MotionGame) {
         val u = art.unit
-        dimAll(c, art, 170)
-        val panelW = minOf(w * 0.86f, u * 150f)
-        val panelH = u * 78f
-        val l = (w - panelW) / 2f
-        val t = (h - panelH) / 2f
-        art.panel(c, l, t, l + panelW, t + panelH)
-        art.center(c, "ROUND OVER", w / 2f, t + u * 10f, u * 7f, Art.ACCENT)
-        art.center(c, g.title, w / 2f, t + u * 15f, u * 3f, Art.MUTED, bold = false)
+        backdrop(c, art, g.theme, 215)
+        val top = resultEntries.maxOfOrNull { it.score } ?: 0
+        val leaders = resultEntries.filter { it.score == top }
+        val headline = when {
+            resultEntries.size < 2 -> "Round over"
+            leaders.size > 1 -> "It's a draw!"
+            else -> "${leaders[0].name} wins!"
+        }
+        art.title(c, headline, w / 2f, u * 15f, u * 8f, if (leaders.size == 1 && resultEntries.size > 1) Art.playerColor(leaders[0].player) else Color.WHITE)
+        art.center(c, "${g.title}  \u2022  ${host.level.label}", w / 2f, u * 20.5f, u * 3f, Art.MUTED, bold = false)
 
-        val leftW = panelW * 0.58f
-        var y = t + u * 24f
-        if (resultEntries.isEmpty()) art.left(c, "Nobody was in view this round.", l + u * 4f, y, u * 3.4f, Art.MUTED)
-        val best = resultEntries.maxOfOrNull { it.score } ?: 0
+        val l = w / 2f - minOf(w * 0.44f, u * 78f)
+        val r = w - l
+        val split = l + (r - l) * 0.6f
+        val cardH = u * 21f
         resultEntries.forEachIndexed { i, e ->
+            val t = u * 25f + i * (cardH + u * 2.5f)
             val color = Art.playerColor(e.player)
-            val crown = if (resultEntries.size > 1 && e.score == best) "  WINNER" else ""
-            art.left(c, "P${e.player + 1}  ${e.score}$crown", l + u * 4f, y, u * 5f, color)
-            val rank = resultRanks.getOrNull(i) ?: -1
-            val badge = when {
-                rank == 0 -> "NEW BEST!"
-                rank > 0 -> "#${rank + 1} all time"
-                else -> ""
-            }
-            if (badge.isNotEmpty()) art.right(c, badge, l + leftW - u * 2f, y, u * 3.2f, if (rank == 0) Art.GOOD else Art.ACCENT)
-            art.left(c, e.detail, l + u * 4f, y + u * 4f, fit(art, e.detail, leftW - u * 6f, u * 2.6f, bold = false), Art.MUTED, bold = false)
-            y += u * 11f
+            art.gradient(c, l, t, split, t + cardH, Art.mix(NIGHT, color, 0.4f), Art.mix(NIGHT, color, 0.12f), u * 3f)
+            art.left(c, e.name, l + u * 4f, t + u * 6f, u * 3.8f, color)
+            art.left(c, e.score.toString(), l + u * 4f, t + u * 14.5f, u * 8f, Color.WHITE)
+            art.left(c, e.detail, l + u * 4f, t + u * 18.6f, art.fit(e.detail, split - l - u * 8f, u * 2.7f, bold = false), Art.SOFT, bold = false)
+            val rank = resultRanks.getOrElse(i) { -1 }
+            if (rank >= 0) art.right(c, if (rank == 0) "NEW BEST!" else "#${rank + 1} all time", split - u * 4f, t + u * 6f, u * 3.4f, if (rank == 0) Art.GOOD else Art.ACCENT)
         }
 
-        val tx = l + leftW + u * 2f
-        art.left(c, "Top scores", tx, t + u * 24f, u * 3.4f, Color.WHITE)
-        var ty = t + u * 29f
-        scoreboard.top(g.id).take(6).forEachIndexed { i, e ->
-            art.left(c, "#${i + 1}  ${e.score}", tx, ty, u * 3f, if (i == 0) Art.ACCENT else Color.WHITE)
-            art.left(c, "P${e.player + 1}  ${dateFormat.format(Date(e.epochMillis))}", tx + u * 18f, ty, u * 2.6f, Art.MUTED, bold = false)
-            ty += u * 4.4f
+        val sl = split + u * 3f
+        art.panel(c, sl, u * 25f, r, u * 69.5f, radius = u * 3f)
+        art.left(c, "Top scores", sl + u * 3f, u * 31f, u * 3.4f, Color.WHITE)
+        val list = scoreboard.top(g.id)
+        for (i in 0 until minOf(list.size, 7)) {
+            val e = list[i]
+            val y = u * 37f + i * u * 5f
+            val color = if (i == 0) Art.ACCENT else Color.WHITE
+            art.left(c, "${i + 1}  ${e.name}", sl + u * 3f, y, u * 3f, color)
+            art.right(c, e.score.toString(), r - u * 3f, y, u * 3f, color)
         }
 
-        val bw = (panelW - u * 12f) / 2f
-        val by = t + panelH - u * 13f
-        for (i in 0..1) {
-            val id = ID_RESULT_BASE + i
-            val on = focusedOrHovered(id, resultsFocus == i)
-            val bl = l + u * 4f + i * (bw + u * 4f)
-            val r = button(id, bl, by, bl + bw, by + u * 9f)
-            art.panel(c, r.left, r.top, r.right, r.bottom, if (on) Art.ACCENT else Art.PANEL_LIGHT, u * 1.5f)
-            art.center(c, if (i == 0) "Play again" else "Choose game", r.centerX(), r.centerY() + u * 1.3f, u * 3.6f, if (on) Color.BLACK else Color.WHITE)
-            if (hoverId == id) art.progressRing(c, r.right - u * 4f, r.centerY(), u * 2f, hoverProgress, Color.BLACK, u * 0.5f)
+        val bw = (r - l - u * 6f) / 3f
+        for (i in RESULT_ITEMS.indices) {
+            val bl = l + i * (bw + u * 3f)
+            textButton(c, art, RESULT_ITEMS[i].first, RESULT_ITEMS[i].second, bl, u * 77f, bl + bw, u * 88f, primary = i == 0)
         }
-    }
-
-    private fun dimAll(c: Canvas, art: Art, alpha: Int) {
-        art.fill.color = Color.argb(alpha, 5, 6, 20)
-        c.drawRect(0f, 0f, w, h, art.fill)
     }
 
     // ---- Hand hover ----
 
     /** Raised hands act as cursors; holding one over a button for [DWELL_NANOS] presses it. */
-    private fun updateHover(c: Canvas, art: Art, now: Long, pose: PoseFrame?, map: CameraMap) {
+    private fun updateHover(c: Canvas, art: Art, pose: PoseFrame?, map: CameraMap) {
         cursorCount = 0
-        pose?.players?.forEach { p ->
-            val j = p.joints
-            val ls = j[PoseTopology.LEFT_SHOULDER]
-            val rs = j[PoseTopology.RIGHT_SHOULDER]
-            val lh = j[PoseTopology.LEFT_HIP]
-            val rh = j[PoseTopology.RIGHT_HIP]
-            if (ls.visibility < 0.3f || rs.visibility < 0.3f) return@forEach
-            val shoulderY = (ls.y + rs.y) / 2f
-            val hipY = if (lh.visibility >= 0.3f && rh.visibility >= 0.3f) (lh.y + rh.y) / 2f else shoulderY + 0.25f
-            val raiseLine = (shoulderY + hipY) / 2f
-            for (wi in intArrayOf(PoseTopology.LEFT_WRIST, PoseTopology.RIGHT_WRIST)) {
-                val wj = j[wi]
-                if (wj.visibility < 0.3f || wj.y > raiseLine || cursorCount >= cursorX.size) continue
-                cursorX[cursorCount] = map.x(wj.x) * h
-                cursorY[cursorCount] = map.y(wj.y) * h
-                cursorCount++
-            }
-        }
+        pose?.players?.forEach { addCursors(it, map) }
         var over = NO_BUTTON
         for (k in 0 until cursorCount) {
             for (i in 0 until buttonCount) {
-                if (buttons[i].rect.contains(cursorX[k], cursorY[k])) {
-                    over = buttons[i].id
-                    break
-                }
+                if (over == NO_BUTTON && buttons[i].rect.contains(cursorX[k], cursorY[k])) over = buttons[i].id
             }
-            if (over != NO_BUTTON) break
         }
-        if (now < hoverCooldownUntil) over = NO_BUTTON
-        if (over != hoverId) {
+        if (now < hoverBlockedUntil) over = NO_BUTTON
+        if (over == hoverId) {
+            hoverSeenNanos = now
+        } else if (over != NO_BUTTON || now - hoverSeenNanos > HOVER_GRACE_NANOS) {
+            // A brief slip off the button does not restart the hold.
             hoverId = over
             hoverStartNanos = now
+            hoverSeenNanos = now
             if (over != NO_BUTTON) audio.play(Audio.Sfx.SELECT)
         }
         hoverProgress = if (hoverId == NO_BUTTON) 0f else ((now - hoverStartNanos).toFloat() / DWELL_NANOS).coerceIn(0f, 1f)
-        if (hoverId != NO_BUTTON && hoverProgress >= 1f) {
+        if (hoverProgress >= 1f) {
             val id = hoverId
-            hoverId = NO_BUTTON
-            hoverCooldownUntil = now + HOVER_COOLDOWN_NANOS
+            val from = screen
+            blockHover()
             // Presses run on the UI thread like any other input (settings may touch the camera).
-            ui.post { synchronized(this) { press(id) } }
+            ui.post { synchronized(this) { if (screen == from) press(id) } }
         }
         for (k in 0 until cursorCount) {
-            art.fill.color = Art.withAlpha(Color.WHITE, 90)
+            art.fill.color = Art.withAlpha(Color.WHITE, 80)
             c.drawCircle(cursorX[k], cursorY[k], art.u(3.4f), art.fill)
-            art.fill.color = Art.ACCENT
-            c.drawCircle(cursorX[k], cursorY[k], art.u(1.6f), art.fill)
+            art.fill.color = Art.playerColor(cursorSlot[k])
+            c.drawCircle(cursorX[k], cursorY[k], art.u(1.7f), art.fill)
+        }
+    }
+
+    /** Hands held above the middle of the torso. */
+    private fun addCursors(p: PlayerPose, map: CameraMap) {
+        val j = p.joints
+        val ls = j[PoseTopology.LEFT_SHOULDER]
+        val rs = j[PoseTopology.RIGHT_SHOULDER]
+        val lh = j[PoseTopology.LEFT_HIP]
+        val rh = j[PoseTopology.RIGHT_HIP]
+        if (ls.visibility < MIN_SEEN || rs.visibility < MIN_SEEN) return
+        val shoulderY = (ls.y + rs.y) / 2f
+        val hipY = if (lh.visibility >= MIN_SEEN && rh.visibility >= MIN_SEEN) (lh.y + rh.y) / 2f else shoulderY + 0.25f
+        for (side in 0..1) {
+            val hand = j[if (side == 0) PoseTopology.LEFT_HAND else PoseTopology.RIGHT_HAND]
+            if (hand.visibility < MIN_SEEN || hand.y > (shoulderY + hipY) / 2f || cursorCount == cursorX.size) continue
+            cursorX[cursorCount] = map.x(hand.x) * h
+            cursorY[cursorCount] = map.y(hand.y) * h
+            cursorSlot[cursorCount++] = p.slot
         }
     }
 
@@ -564,13 +743,39 @@ class Shell(
         const val NO_BUTTON = Int.MIN_VALUE
         const val ID_SCORES = 100
         const val ID_SETTINGS = 101
-        const val ID_BACK = 999
-        const val ID_TAB_BASE = 200
-        const val ID_PAUSE_BASE = 300
-        const val ID_RESULT_BASE = 400
+        const val ID_BACK = 102
+        const val ID_START = 103
+        const val ID_COUNT = 110
+        const val ID_LEVEL = 120
+        const val ID_PREV = 130
+        const val ID_NAME = 140
+        const val ID_NEXT = 150
+        const val ID_TAB = 200
+        const val ID_RESUME = 300
+        const val ID_RESTART = 301
+        const val ID_LOBBY = 302
+        const val ID_PAUSE_SETTINGS = 303
+        const val ID_QUIT = 304
+        const val ID_LETTER = 400
+        const val ID_RENAME_DELETE = 426
+        const val ID_RENAME_OK = 427
+        const val COLUMNS = 7
         const val DWELL_NANOS = 1_200_000_000L
-        const val HOVER_COOLDOWN_NANOS = 800_000_000L
-        val PAUSE_ITEMS = listOf("Resume", "Restart", "Settings", "Quit to games")
+        const val HOVER_COOLDOWN_NANOS = 900_000_000L
+        const val HOVER_GRACE_NANOS = 180_000_000L
+        const val FADE_S = 0.2f
+        /** Icon time restarts every 10 minutes, so it stays precise as a Float. */
+        const val ICON_LOOP_NANOS = 600_000_000_000L
+        const val MIN_SEEN = 0.3f
+        val NIGHT = Color.rgb(9, 11, 30)
+        val INK = Color.rgb(16, 18, 40)
+        val LEVELS = MotionGame.Level.values()
+        val RENAME_KEYS = List(26) { ('A' + it).toString() } + "Del" + "OK"
+        val PAUSE_ITEMS = listOf(
+            ID_RESUME to "Resume", ID_RESTART to "Restart", ID_LOBBY to "Change players",
+            ID_PAUSE_SETTINGS to "Settings", ID_QUIT to "Quit to games",
+        )
+        val RESULT_ITEMS = listOf(ID_RESTART to "Play again", ID_LOBBY to "Change players", ID_QUIT to "Choose game")
         val ACTIVE = setOf(MotionGame.Phase.COUNTDOWN, MotionGame.Phase.PLAYING)
     }
 }

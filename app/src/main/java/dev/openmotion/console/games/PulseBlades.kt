@@ -7,239 +7,313 @@ import dev.openmotion.console.Audio
 import dev.openmotion.console.MotionGame
 import dev.openmotion.console.Music
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Rhythm slicing in the style of block-cutting VR games, rebuilt for a camera and a TV: blocks fly
- * toward the player on the beat of a generated track; cut pink with the left hand, blue with the
- * right, in the arrow's direction. Timing comes from the music's playback position.
+ * Rhythm slicing for a camera and a TV: blocks fly toward the player on the beat of a generated
+ * track; cut pink with the left hand, blue with the right, along the arrow. Timing comes from the
+ * music's playback position. Two players get the same blocks on their own lanes.
+ *
+ * Forgiving by design: any movement of the right hand through a block near its beat cuts it (only Hard
+ * demands a real swipe along the arrow), late cuts get extra time to cover camera and TV delay, the other hand passing over a block does nothing, and below Hard a cut
+ * against the arrow still scores fewer points. Arrows are introduced as the song goes on.
  */
 class PulseBlades : MotionGame(
     id = "pulse_blades",
     title = "Pulse Blades",
     tagline = "Cut blocks to the beat",
-    howTo = "Pink = left hand, blue = right. Cut along the arrow. Dodge nothing, miss nothing.",
+    howTo = "Swipe through each block as its frame closes. Pink: left hand. Blue: right hand.",
+    theme = Color.rgb(244, 114, 182),
 ) {
     private enum class Dir(val dx: Float, val dy: Float) {
         UP(0f, -1f), DOWN(0f, 1f), LEFT(-1f, 0f), RIGHT(1f, 0f), ANY(0f, 0f)
     }
 
     private class Note(val time: Float, val col: Int, val row: Int, val side: Int, val dir: Dir, val bomb: Boolean) {
-        var done = false
-        /** Screen-world position and size at the moment it was resolved (for effects). */
-        var hx = 0f
-        var hy = 0f
+        /** Per player: cut or missed. */
+        val done = BooleanArray(MAX_SLOTS)
     }
 
     private class Shard(var x: Float, var y: Float, var vx: Float, var vy: Float, val color: Int, val size: Float) {
         var age = 0f
     }
 
+    /** Lane geometry around one player, smoothed. */
+    private class Lanes {
+        var x = 0f
+        var y = 0f
+        var lane = 0.12f
+    }
+
     /** Generated on a background thread during the countdown (synthesis takes a moment). */
     @Volatile private var music: Music? = null
     private var musicLoader: Thread? = null
-    private var musicStarted = false
+    private var beatLen = 0.5f
     private val notes = ArrayList<Note>()
-    private var nextNote = 0
+    /** First note that can still matter; everything before it is finished. */
+    private var firstLive = 0
     private val shards = ArrayList<Shard>()
+    private val lanes = Array(MAX_SLOTS) { Lanes() }
     private var songTime = 0f
     private var lastBeat = -1
     private var beatPulse = 0f
-    private var cuts = 0
     private var total = 0
+    private var lead = 2f
+    /** Seconds before and after the beat in which a cut counts. */
+    private var early = 0.28f
+    private var late = 0.4f
+    private val lastCut = FloatArray(MAX_SLOTS * 2)
 
-    // Lane geometry around the player, smoothed.
-    private var ax = 0f
-    private var ay = 0f
-    private var lane = 0.12f
+    override val minSwipeSpeed: Float get() = if (level == Level.HARD) 0.9f else 0.25f
 
     override fun onRoundStart() {
-        music?.stop()
-        music = null
-        musicStarted = false
-        val bpm = 110 + rng.nextInt(4) * 5
+        stopMusic()
+        val bpm = when (level) { Level.EASY -> 92; Level.NORMAL -> 102; Level.HARD -> 114 } + rng.nextInt(3) * 4
+        lead = when (level) { Level.EASY -> 2.4f; Level.NORMAL -> 2.1f; Level.HARD -> 1.6f }
+        early = when (level) { Level.EASY -> 0.32f; Level.NORMAL -> 0.26f; Level.HARD -> 0.18f }
+        late = when (level) { Level.EASY -> 0.45f; Level.NORMAL -> 0.36f; Level.HARD -> 0.22f }
+        lastCut.fill(-1f)
         val seed = rng.nextInt()
         musicLoader = Thread({ music = Music(bpm, seed) }, "music-synth").also { it.start() }
-        buildChart(60f / bpm)
-        nextNote = 0
+        beatLen = 60f / bpm
+        buildChart()
+        firstLive = 0
         shards.clear()
         songTime = 0f
         lastBeat = -1
-        cuts = 0
-        total = notes.count { !it.bomb }
-        val b = primaryBody()
-        ax = b.cx
-        ay = b.shoulderY
-        lane = (b.shoulderW * 0.8f).coerceIn(0.08f, 0.16f)
+        beatPulse = 0f
+        total = notes.count { !it.bomb } * playerCount
+        for (slot in 0 until playerCount) followBody(slot, 1f)
     }
 
     override fun onPlay() {
         // Normally ready long before the countdown ends; wait for it rather than drift off the beat.
         musicLoader?.join(2000)
         musicLoader = null
-        music?.start()
-        musicStarted = true
+        music?.start(muted = !audio.enabled)
     }
 
     override fun onPausedChanged(paused: Boolean) {
         music?.setPaused(paused)
     }
 
-    override fun onRoundEnd() {
+    override fun onRoundEnd() = stopMusic()
+
+    private fun stopMusic() {
         musicLoader?.join(2000)
         musicLoader = null
         music?.stop()
         music = null
-        musicStarted = false
     }
 
-    override fun isFinished(): Boolean = songTime > roundSeconds + 1.5f
+    override fun isFinished(): Boolean = elapsed >= roundSeconds
 
-    /** Procedural chart: phrases of 1-2 notes per beat, alternating down/up cuts per hand. */
-    private fun buildChart(beat: Float) {
+    /** Procedural chart: up to two notes per beat, alternating down and up cuts per hand. */
+    private fun buildChart() {
         notes.clear()
         val lastDir = arrayOf(Dir.UP, Dir.UP)
-        var t = LEAD + beat * 2
-        val end = roundSeconds.toFloat()
-        while (t < end) {
+        var lastSide = 1
+        // First block lands on a whole beat, after it has had time to fly in.
+        var beat = kotlin.math.ceil(lead / beatLen).toInt() + 1f
+        val end = roundSeconds - 1f
+        while (beat * beatLen < end) {
+            val t = beat * beatLen
             val progress = t / end
-            val density = 0.45f + 0.5f * progress
+            val density = when (level) {
+                Level.EASY -> 0.35f + 0.25f * progress
+                Level.NORMAL -> 0.42f + 0.35f * progress
+                Level.HARD -> 0.5f + 0.45f * progress
+            }
             if (rng.nextFloat() < density) {
-                val both = rng.nextFloat() < 0.15f + 0.25f * progress
-                val sides = if (both) intArrayOf(0, 1) else intArrayOf(rng.nextInt(2))
-                for (side in sides) {
-                    val dir = when {
-                        rng.nextFloat() < 0.15f -> Dir.ANY
-                        rng.nextFloat() < 0.2f + 0.2f * progress -> if (side == 0) Dir.LEFT else Dir.RIGHT
-                        else -> if (lastDir[side] == Dir.DOWN) Dir.UP else Dir.DOWN
-                    }
+                val pairs = when (level) { Level.EASY -> 0.1f * progress; Level.NORMAL -> 0.08f + 0.17f * progress; Level.HARD -> 0.15f + 0.25f * progress }
+                val both = rng.nextFloat() < pairs
+                // Mostly left, right, left: each arm gets time to come back.
+                val only = if (level != Level.HARD || rng.nextFloat() < 0.6f) 1 - lastSide else lastSide
+                lastSide = only
+                for (side in 0..1) {
+                    if (!both && side != only) continue
+                    val dir = pickDir(side, lastDir[side], progress)
                     if (dir == Dir.UP || dir == Dir.DOWN) lastDir[side] = dir
-                    val col = if (side == 0) rng.nextInt(2) else 2 + rng.nextInt(2)
+                    val outer = level == Level.HARD && rng.nextFloat() < 0.5f
+                    val col = if (side == 0) (if (outer) 0 else 1) else (if (outer) 3 else 2)
                     notes.add(Note(t, col, rng.nextInt(2), side, dir, bomb = false))
                 }
-                if (!both && rng.nextFloat() < 0.06f + 0.1f * progress) {
-                    notes.add(Note(t, if (rng.nextBoolean()) 1 else 2, rng.nextInt(2), 0, Dir.ANY, bomb = true))
+                if (!both && level == Level.HARD && progress > 0.25f && rng.nextFloat() < 0.12f) {
+                    // On the idle hand's side, so it never hides behind the block to cut.
+                    notes.add(Note(t, if (only == 0) 2 else 1, rng.nextInt(2), 0, Dir.ANY, bomb = true))
                 }
             }
-            val half = progress > 0.4f && rng.nextFloat() < 0.25f
-            t += if (half) beat / 2f else beat
+            val half = level == Level.HARD && progress > 0.4f && rng.nextFloat() < 0.25f
+            // Off-beat notes return to the beat afterwards.
+            beat += if (half || beat % 1f != 0f) 0.5f else 1f
+        }
+    }
+
+    private fun pickDir(side: Int, last: Dir, progress: Float): Dir {
+        val arrowsFrom = when (level) { Level.EASY -> 0.35f; Level.NORMAL -> 0.15f; Level.HARD -> 0f }
+        val anyShare = when (level) { Level.EASY -> 0.5f; Level.NORMAL -> 0.3f; Level.HARD -> 0.15f }
+        val sideways = when (level) { Level.EASY -> 0f; Level.NORMAL -> 0.2f * progress; Level.HARD -> 0.2f + 0.2f * progress }
+        return when {
+            progress < arrowsFrom || rng.nextFloat() < anyShare -> Dir.ANY
+            rng.nextFloat() < sideways -> if (side == 0) Dir.LEFT else Dir.RIGHT
+            else -> if (last == Dir.DOWN) Dir.UP else Dir.DOWN
         }
     }
 
     override fun onTick(dt: Float) {
-        val m = music?.takeIf { musicStarted }
-        songTime = if (m != null) m.position() else songTime + dt
-        val beatLen = m?.beatSeconds ?: 0.5f
+        val m = music
+        songTime = if (m != null) max(m.position() - setup.beatOffsetMs / 1000f, 0f) else songTime + dt
         val beatIndex = (songTime / beatLen).toInt()
-        if (beatIndex != lastBeat && songTime >= 0f) {
+        if (beatIndex != lastBeat) {
             lastBeat = beatIndex
             beatPulse = 1f
         }
         beatPulse = max(0f, beatPulse - dt * 4f)
+        for (slot in 0 until playerCount) followBody(slot, (dt * 3f).coerceAtMost(1f))
 
-        val b = primaryBody()
-        ax += (b.cx - ax) * 0.05f
-        ay += (b.shoulderY - ay) * 0.05f
-        lane += ((b.shoulderW * 0.8f).coerceIn(0.08f, 0.16f) - lane) * 0.05f
-
-        // Unhit notes past the window are misses.
-        for (n in notes) {
-            if (n.done || songTime - n.time <= WINDOW) continue
-            if (n.time > songTime) break
-            n.done = true
-            if (!n.bomb) miss(nearestSlot(targetX(n.col)), targetX(n.col), targetY(n.row))
+        // Uncut notes past the window are misses.
+        while (firstLive < notes.size && songTime - inputLag - notes[firstLive].time > late) {
+            val n = notes[firstLive++]
+            for (slot in 0 until playerCount) {
+                if (n.done[slot]) continue
+                n.done[slot] = true
+                if (!n.bomb) miss(slot, targetX(slot, n.col), targetY(slot, n.row))
+            }
         }
-        val it = shards.iterator()
-        while (it.hasNext()) {
-            val sh = it.next()
+        shards.removeAll { sh ->
             sh.vy += 1.6f * dt
             sh.x += sh.vx * dt
             sh.y += sh.vy * dt
             sh.age += dt
-            if (sh.age > 0.8f) it.remove()
+            sh.age > SHARD_LIFE
         }
     }
 
-    private fun targetX(col: Int) = ax + (col - 1.5f) * lane * 1.25f
-    private fun targetY(row: Int) = ay - lane * 0.3f + row * lane * 1.25f
-    private val blockR: Float get() = lane * 0.5f
+    private fun followBody(slot: Int, k: Float) {
+        val b = body(slot)
+        val l = lanes[slot]
+        val widest = if (playerCount > 1) 0.11f else 0.16f
+        l.lane += ((b.shoulderW * 0.8f).coerceIn(0.08f, widest) - l.lane) * k
+        // All lanes stay on screen even when the player stands near an edge.
+        val half = l.lane * 2.6f
+        l.x += (b.cx.coerceIn(half, aspect - half) - l.x) * k
+        l.y += (b.shoulderY.coerceIn(0.3f, 0.8f) - l.y) * k
+    }
+
+    /** Hard spreads small blocks over four lanes; otherwise each hand has one lane of big ones. */
+    private fun cell(slot: Int) = lanes[slot].lane * if (level == Level.HARD) 1.25f else 1.75f
+    private fun targetX(slot: Int, col: Int) = lanes[slot].x + (col - 1.5f) * cell(slot)
+    private fun targetY(slot: Int, row: Int) = lanes[slot].y + (row - 0.24f) * cell(slot)
+    private fun blockR(slot: Int) = cell(slot) * 0.42f
 
     override fun onSwipe(slot: Int, side: Int, x0: Float, y0: Float, x1: Float, y1: Float, speed: Float) {
         val dx = x1 - x0
         val dy = y1 - y0
         val len = max(sqrt(dx * dx + dy * dy), 1e-4f)
-        for (n in notes) {
-            if (n.time - songTime > WINDOW) break
-            if (n.done || abs(n.time - songTime) > WINDOW) continue
-            val tx = targetX(n.col)
-            val ty = targetY(n.row)
-            if (distToSegment(tx, ty, x0, y0, x1, y1) > blockR + HIT_PAD) continue
-            n.done = true
-            n.hx = tx
-            n.hy = ty
+        val pad = when (level) { Level.EASY -> 0.06f; Level.NORMAL -> 0.05f; Level.HARD -> 0.035f }
+        val t = songTime - inputLag
+        for (i in firstLive until notes.size) {
+            val n = notes[i]
+            val off = t - n.time
+            if (off < -early) break
+            if (n.done[slot] || if (n.bomb) abs(off) > BOMB_WINDOW else off > late) continue
+            // The other hand crossing a block is not a mistake.
+            if (!n.bomb && (n.side != side || t - lastCut[slot * 2 + side] < RECUT_S)) continue
+            val tx = targetX(slot, n.col)
+            val ty = targetY(slot, n.row)
+            if (distToSegment(tx, ty, x0, y0, x1, y1) > blockR(slot) + (if (n.bomb) 0f else pad)) continue
+            n.done[slot] = true
+            if (!n.bomb) lastCut[slot * 2 + side] = t
             if (n.bomb) {
                 penalty(slot, 50, tx, ty)
                 audio.play(Audio.Sfx.BOMB)
                 continue
             }
-            val dirOk = n.dir == Dir.ANY || (dx / len) * n.dir.dx + (dy / len) * n.dir.dy >= DIR_DOT
-            if (n.side != side || !dirOk) {
-                miss(slot, tx, ty, if (n.side != side) "WRONG HAND" else "WRONG WAY")
+            val along = n.dir == Dir.ANY || (dx / len) * n.dir.dx + (dy / len) * n.dir.dy >= DIR_DOT
+            if (!along && level == Level.HARD) {
+                miss(slot, tx, ty, "WRONG WAY")
                 continue
             }
-            val accuracy = 1f - abs(n.time - songTime) / WINDOW
-            val base = 60 + (40 * accuracy).toInt()
-            hit(slot, base, tx, ty, if (accuracy > 0.7f) "PERFECT" else null)
-            cuts++
-            audio.play(Audio.Sfx.HIT)
-            val color = if (n.side == 0) Art.LEFT_HAND else Art.RIGHT_HAND
-            for (k in 0 until 6) {
-                val a = rng.nextFloat() * 6.283f
-                shards.add(Shard(tx, ty, dx / len * 0.6f + kotlin.math.cos(a) * 0.4f, dy / len * 0.6f + kotlin.math.sin(a) * 0.4f, color, blockR * (0.3f + rng.nextFloat() * 0.3f)))
+            val accuracy = 1f - if (off < 0f) -off / early else off / late
+            when {
+                !along -> hit(slot, 40, tx, ty, "OK")
+                accuracy > 0.5f -> hit(slot, 100, tx, ty, "PERFECT")
+                else -> hit(slot, 70, tx, ty, "GOOD")
             }
+            audio.play(Audio.Sfx.HIT)
+            burst(tx, ty, dx / len, dy / len, if (n.side == 0) Art.LEFT_HAND else Art.RIGHT_HAND, blockR(slot))
+        }
+    }
+
+    /** The next block [side] has to cut: seconds until its beat, then its position (tests play with this). */
+    internal fun nextBlock(slot: Int, side: Int): Triple<Float, Float, Float>? {
+        val n = notes.drop(firstLive).firstOrNull { it.side == side && !it.bomb && !it.done[slot] } ?: return null
+        return Triple(n.time - songTime, targetX(slot, n.col), targetY(slot, n.row))
+    }
+
+    private fun burst(x: Float, y: Float, dx: Float, dy: Float, color: Int, r: Float) {
+        repeat(6) {
+            val a = rng.nextFloat() * 6.283f
+            shards.add(Shard(x, y, dx * 0.6f + cos(a) * 0.4f, dy * 0.6f + sin(a) * 0.4f, color, r * (0.3f + rng.nextFloat() * 0.3f)))
         }
     }
 
     override fun handColor(slot: Int, side: Int) = if (side == 0) Art.LEFT_HAND else Art.RIGHT_HAND
 
-    override fun hudExtra() = "Cut $cuts / $total"
+    override fun hudExtra(): String {
+        val cuts = players.sumOf { it.hits }
+        return hudText(cuts) { "Cut $cuts / $total" }
+    }
 
     override fun resultDetail(p: PlayerScore) = "${p.hits} cuts, ${p.misses} misses, best combo ${p.bestCombo}"
 
     override fun drawWorld(c: Canvas, art: Art) {
-        val vx = ax
-        val vy = ay - lane * 3.2f
-        // Lane rails from the horizon to each target, pulsing on the beat.
-        art.stroke.strokeWidth = art.u(0.3f)
-        art.stroke.color = Art.withAlpha(Color.WHITE, (50 + 80 * beatPulse).toInt())
-        for (col in 0..3) for (row in 0..1) {
-            c.drawLine(sx(vx), sy(vy), sx(targetX(col)), sy(targetY(row)), art.stroke)
-        }
-        // Target frames.
-        val r = blockR * s
-        for (col in 0..3) for (row in 0..1) {
-            val x = sx(targetX(col))
-            val y = sy(targetY(row))
-            art.outline(c, x - r, y - r, x + r, y + r, Art.withAlpha(Color.WHITE, 60 + (60 * beatPulse).toInt()), art.u(0.3f), r * 0.25f)
-        }
-        // Blocks in flight, far to near (drawn back to front).
-        for (i in notes.indices.reversed()) {
-            val n = notes[i]
-            if (n.done) continue
-            val until = n.time - songTime
-            if (until > LEAD || until < -WINDOW) continue
-            val p = (1f - until / LEAD).coerceIn(0f, 1.1f)
-            val e = p * p
-            val x = vx + (targetX(n.col) - vx) * e
-            val y = vy + (targetY(n.row) - vy) * e
-            val size = blockR * (0.15f + 0.85f * e)
-            drawBlock(c, art, sx(x), sy(y), size * s, n, (255 * (0.4f + 0.6f * p).coerceAtMost(1f)).toInt())
-        }
+        for (slot in 0 until playerCount) drawLanes(c, art, slot)
         for (sh in shards) {
-            art.fill.color = Art.withAlpha(sh.color, (255 * (1f - sh.age / 0.8f)).toInt())
+            art.fill.color = Art.withAlpha(sh.color, (255 * (1f - sh.age / SHARD_LIFE)).toInt())
             val h = sh.size * s
             c.drawRect(sx(sh.x) - h, sy(sh.y) - h, sx(sh.x) + h, sy(sh.y) + h, art.fill)
+        }
+    }
+
+    private fun drawLanes(c: Canvas, art: Art, slot: Int) {
+        val vx = lanes[slot].x
+        val vy = lanes[slot].y - lanes[slot].lane * 3.2f
+        val r = blockR(slot) * s
+        val cols = if (level == Level.HARD) 0..3 else 1..2
+        for (col in cols) {
+            val tint = if (col < 2) Art.LEFT_HAND else Art.RIGHT_HAND
+            for (row in 0..1) {
+                val x = sx(targetX(slot, col))
+                val y = sy(targetY(slot, row))
+                art.stroke.strokeWidth = art.u(0.25f)
+                art.stroke.color = Art.withAlpha(tint, (35 + 50 * beatPulse).toInt())
+                c.drawLine(sx(vx), sy(vy), x, y, art.stroke)
+                art.outline(c, x - r, y - r, x + r, y + r, Art.withAlpha(tint, 90 + (80 * beatPulse).toInt()), art.u(0.35f), r * 0.25f)
+            }
+        }
+        // Blocks in flight, far to near.
+        var last = firstLive
+        while (last < notes.size && notes[last].time - songTime <= lead) last++
+        for (i in last - 1 downTo firstLive) {
+            val n = notes[i]
+            if (n.done[slot]) continue
+            val until = n.time - songTime
+            val p = (1f - until / lead).coerceIn(0f, 1f)
+            val e = p * p
+            val tx = targetX(slot, n.col)
+            val ty = targetY(slot, n.row)
+            val alpha = (255 * (0.4f + 0.6f * p)).toInt()
+            drawBlock(c, art, sx(vx + (tx - vx) * e), sy(vy + (ty - vy) * e), r * (0.15f + 0.85f * e), n, alpha)
+            // A frame closes onto the target: swipe when it touches the block.
+            if (!n.bomb && until < CUE_S) {
+                val q = r * (1f + 1.1f * (until / CUE_S).coerceAtLeast(0f))
+                val ready = until < early * 0.5f
+                art.outline(c, sx(tx) - q, sy(ty) - q, sx(tx) + q, sy(ty) + q, if (ready) Color.WHITE else Art.withAlpha(Color.WHITE, 130), art.u(if (ready) 0.9f else 0.5f), q * 0.25f)
+            }
         }
     }
 
@@ -260,30 +334,33 @@ class PulseBlades : MotionGame(
         c.drawRoundRect(x - r * 0.8f, y - r * 0.8f, x + r * 0.8f, y + r * 0.8f, r * 0.2f, r * 0.2f, art.fill)
         if (n.dir == Dir.ANY) {
             art.fill.color = Art.withAlpha(Color.WHITE, alpha)
-            c.drawCircle(x, y, r * 0.28f, art.fill)
+            c.drawCircle(x, y, r * 0.3f, art.fill)
         } else {
-            art.arrow(c, x, y, n.dir.dx, n.dir.dy, r * 0.55f, Art.withAlpha(Color.WHITE, alpha))
+            art.arrow(c, x, y, n.dir.dx, n.dir.dy, r * 0.6f, Art.withAlpha(Color.WHITE, alpha))
         }
     }
 
     override fun drawIcon(c: Canvas, art: Art, cx: Float, cy: Float, size: Float, t: Float) {
-        val bob = kotlin.math.sin(t * 3f) * size * 0.03f
+        val bob = sin(t * 3f) * size * 0.03f
         val r = size * 0.2f
-        art.fill.color = Art.LEFT_HAND
-        c.drawRoundRect(cx - size * 0.42f, cy - r + bob, cx - size * 0.42f + 2 * r, cy + r + bob, r * 0.25f, r * 0.25f, art.fill)
-        art.arrow(c, cx - size * 0.42f + r, cy + bob, 0f, 1f, r * 0.55f, Color.WHITE)
-        art.fill.color = Art.RIGHT_HAND
-        c.drawRoundRect(cx + size * 0.02f, cy - r - bob, cx + size * 0.02f + 2 * r, cy + r - bob, r * 0.25f, r * 0.25f, art.fill)
-        art.arrow(c, cx + size * 0.02f + r, cy - bob, 0f, -1f, r * 0.55f, Color.WHITE)
+        for (side in 0..1) {
+            val x = if (side == 0) cx - size * 0.22f else cx + size * 0.22f
+            val y = if (side == 0) cy + bob else cy - bob
+            art.fill.color = if (side == 0) Art.LEFT_HAND else Art.RIGHT_HAND
+            c.drawRoundRect(x - r, y - r, x + r, y + r, r * 0.25f, r * 0.25f, art.fill)
+            art.arrow(c, x, y, 0f, if (side == 0) 1f else -1f, r * 0.55f, Color.WHITE)
+        }
     }
 
     private companion object {
-        /** Seconds a block is visible before it reaches the player. */
-        const val LEAD = 1.6f
-        /** Hit window either side of the beat. */
-        const val WINDOW = 0.2f
-        const val HIT_PAD = 0.03f
-        /** Cut direction must be within ~60 degrees of the arrow. */
-        const val DIR_DOT = 0.5f
+        /** One swing cuts one block: the same hand needs this long before the next. */
+        const val RECUT_S = 0.12f
+        /** Cut direction must be within ~65 degrees of the arrow. */
+        const val DIR_DOT = 0.42f
+        /** Bombs only count while they are right in front of the player. */
+        const val BOMB_WINDOW = 0.12f
+        /** The closing frame appears this long before the beat. */
+        const val CUE_S = 0.7f
+        const val SHARD_LIFE = 0.8f
     }
 }

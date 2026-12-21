@@ -13,12 +13,16 @@ import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
 
-/** Walls with a pose cut-out rush toward you; strike the pose before the wall arrives. */
+/**
+ * Walls with a pose cut-out rush toward you; strike the pose before the wall arrives. Each player
+ * gets a figure on their own spot whose arms turn green as they match.
+ */
 class ShapeShift : MotionGame(
     id = "shape_shift",
     title = "Shape Shift",
     tagline = "Match the pose before the wall hits",
     howTo = "Copy the figure with your arms. Hold it as the wall arrives.",
+    theme = Color.rgb(129, 140, 248),
 ) {
     /** Arm directions in degrees, screen space: 0 = right, 90 = up, 180 = left, 270 = down. */
     private class Shape(val name: String, val left: Float, val right: Float)
@@ -31,11 +35,11 @@ class ShapeShift : MotionGame(
     }
 
     private class Arms {
-        var seen = false
-        var left = 270f
-        var right = 270f
-        var leftSeen = false
-        var rightSeen = false
+        /** Last seen angle per side, and when; stale angles do not count. */
+        val angle = FloatArray(2)
+        val nanos = LongArray(2)
+        /** Best match while the wall was arriving. */
+        var best = 0f
     }
 
     private val arms = Array(MAX_SLOTS) { Arms() }
@@ -53,11 +57,12 @@ class ShapeShift : MotionGame(
     }
 
     override fun onPose(slot: Int, joints: List<Joint>) {
-        if (slot !in arms.indices) return
         val a = arms[slot]
-        a.seen = true
-        a.leftSeen = armAngle(joints, PoseTopology.LEFT_SHOULDER, PoseTopology.LEFT_WRIST)?.also { a.left = it } != null
-        a.rightSeen = armAngle(joints, PoseTopology.RIGHT_SHOULDER, PoseTopology.RIGHT_WRIST)?.also { a.right = it } != null
+        armAngle(joints, PoseTopology.LEFT_SHOULDER, PoseTopology.LEFT_WRIST)?.let { a.angle[0] = it; a.nanos[0] = nowNanos }
+        armAngle(joints, PoseTopology.RIGHT_SHOULDER, PoseTopology.RIGHT_WRIST)?.let { a.angle[1] = it; a.nanos[1] = nowNanos }
+        // Judged over the last moments, not one instant: a tracking hiccup must not cost the wall.
+        val w = wall ?: return
+        if (!w.resolved && (1f - w.t) * w.travel <= JUDGE_S) a.best = maxOf(a.best, quality(a, w.shape))
     }
 
     private fun armAngle(j: List<Joint>, shoulder: Int, wrist: Int): Float? {
@@ -76,11 +81,18 @@ class ShapeShift : MotionGame(
             gap -= dt
             if (gap <= 0f) {
                 val progress = (elapsed / roundSeconds).coerceIn(0f, 1f)
+                val travel = when (level) {
+                    Level.EASY -> 4.2f - 1.2f * progress
+                    Level.NORMAL -> 3.5f - 1.3f * progress
+                    Level.HARD -> 2.8f - 1.2f * progress
+                }
+                // No wall that could not arrive in time.
+                if (timeLeft < travel) return
                 var shape = SHAPES[rng.nextInt(SHAPES.size)]
                 if (shape === lastShape) shape = SHAPES[(SHAPES.indexOf(shape) + 1) % SHAPES.size]
                 lastShape = shape
-                wall = Wall(shape, 3.4f - 1.4f * progress)
-                walls++
+                arms.forEach { it.best = 0f }
+                wall = Wall(shape, travel)
             }
             return
         }
@@ -98,46 +110,47 @@ class ShapeShift : MotionGame(
 
     private fun resolve(w: Wall) {
         w.resolved = true
-        var bestQ = 0f
+        walls++
         for (p in players) {
-            val a = arms[p.slot]
-            if (!a.seen) continue
-            val q = quality(a, w.shape)
-            bestQ = maxOf(bestQ, q)
-            val x = primaryBody().cx
+            val q = arms[p.slot].best
+            w.quality = maxOf(w.quality, q)
+            val x = body(p.slot).cx
             when {
-                q >= 0.85f -> hit(p.slot, 300, x, 0.3f, "PERFECT")
-                q >= 0.55f -> hit(p.slot, (120 + 150 * q).toInt(), x, 0.3f, "GOOD")
-                else -> miss(p.slot, x, 0.3f, "SPLAT")
+                q >= 0.8f -> hit(p.slot, 300, x, 0.34f, "PERFECT")
+                q >= PASS -> hit(p.slot, (120 + 150 * q).toInt(), x, 0.34f, "GOOD")
+                else -> miss(p.slot, x, 0.34f, "SPLAT")
             }
         }
-        w.quality = bestQ
-        if (bestQ >= 0.55f) {
+        if (w.quality >= PASS) {
             cleared++
             audio.play(Audio.Sfx.HIT)
-        } else {
-            flash(Art.BAD)
         }
     }
 
-    /** 1 = exact, 0 = 50 degrees or more off on average. */
+    /** 1 = exact, 0 = [tolerance] degrees or more off on the worse arm. */
     private fun quality(a: Arms, shape: Shape): Float {
-        if (!a.leftSeen || !a.rightSeen) return 0f
-        val err = (angleDiff(a.left, shape.left) + angleDiff(a.right, shape.right)) / 2f
-        return (1f - err / 50f).coerceIn(0f, 1f)
+        if (!fresh(a, 0) || !fresh(a, 1)) return 0f
+        val err = maxOf(angleDiff(a.angle[0], shape.left), angleDiff(a.angle[1], shape.right))
+        return (1f - err / tolerance).coerceIn(0f, 1f)
     }
+
+    private val tolerance: Float
+        get() = when (level) { Level.EASY -> 75f; Level.NORMAL -> 60f; Level.HARD -> 45f }
+
+    private fun fresh(a: Arms, side: Int) = nowNanos - a.nanos[side] < STALE_NANOS
+
+    private fun matches(a: Arms, side: Int, target: Float) = fresh(a, side) && angleDiff(a.angle[side], target) < tolerance * (1f - PASS)
 
     private fun angleDiff(a: Float, b: Float): Float {
         val d = abs(a - b) % 360f
         return min(d, 360f - d)
     }
 
-    override fun hudExtra() = "Walls $cleared / $walls"
+    override fun hudExtra() = hudText(cleared * 1000 + walls) { "Walls $cleared / $walls" }
 
     override fun resultDetail(p: PlayerScore) = "${p.hits} walls cleared, ${p.misses} splats, best streak ${p.bestCombo}"
 
     override fun drawWorld(c: Canvas, art: Art) {
-        val body = primaryBody()
         val w = wall ?: return
         val e = if (w.resolved) 1f else w.t * w.t
         // Wall grows from a small panel far away to the full screen.
@@ -152,7 +165,7 @@ class ShapeShift : MotionGame(
         val b = sy(cy + height / 2f)
         val wallColor = when {
             !w.resolved -> Color.rgb(99, 102, 241)
-            w.quality >= 0.55f -> Art.GOOD
+            w.quality >= PASS -> Art.GOOD
             else -> Art.BAD
         }
         val alpha = if (w.resolved) (160 * (1f - w.after / 0.9f)).toInt() else (60 + 90 * e).toInt()
@@ -162,39 +175,38 @@ class ShapeShift : MotionGame(
         art.stroke.strokeWidth = art.u(0.5f)
         c.drawRect(l, t, r, b, art.stroke)
 
-        // The cut-out figure, sized to the player and scaled with the wall.
-        val figScale = 0.35f + 0.65f * e
-        val fx = body.cx + (cx - body.cx) * (1f - e)
-        drawFigure(c, art, fx, body.shoulderY, body.shoulderW * figScale, body.reach * figScale, w.shape, Art.withAlpha(Color.WHITE, 235))
-        art.center(c, w.shape.name, sx(cx), t + art.u(6f), art.u(3.6f + 2f * e), Color.WHITE)
+        art.title(c, w.shape.name, sx(cx), sy(0.95f), art.u(5f + 2f * e), Color.WHITE)
+        if (w.resolved) return
 
-        // Live feedback: how close each arm is.
-        if (!w.resolved) {
-            for (p in players) {
-                val a = arms[p.slot]
-                if (!a.seen) continue
-                val lOk = a.leftSeen && angleDiff(a.left, w.shape.left) < 25f
-                val rOk = a.rightSeen && angleDiff(a.right, w.shape.right) < 25f
-                val y = sy(0.94f) - p.slot * art.u(5f)
-                art.center(c, "P${p.slot + 1}  LEFT ${if (lOk) "OK" else "--"}   RIGHT ${if (rOk) "OK" else "--"}", sx(cx), y, art.u(3.2f), if (lOk && rOk) Art.GOOD else Art.MUTED)
-            }
+        // The figure to copy, on each player's own spot, growing with the wall.
+        val scale = 0.5f + 0.5f * e
+        for (slot in 0 until playerCount) {
+            val body = body(slot)
+            val a = arms[slot]
+            drawFigure(c, art, body, scale, w.shape, matches(a, 0, w.shape.left), matches(a, 1, w.shape.right))
         }
     }
 
-    /** Stick figure with arms at the shape's angles: shoulders at (x, y), [sw] shoulder width, [arm] arm length (world units). */
-    private fun drawFigure(c: Canvas, art: Art, x: Float, y: Float, sw: Float, arm: Float, shape: Shape, color: Int) {
-        art.stroke.color = color
+    private fun drawFigure(c: Canvas, art: Art, b: Body, scale: Float, shape: Shape, leftOk: Boolean, rightOk: Boolean) {
+        val x = b.cx
+        val y = b.shoulderY
+        val sw = b.shoulderW * scale
+        val arm = b.reach * scale * 0.85f
+        art.stroke.color = Art.withAlpha(Color.WHITE, 220)
         art.stroke.strokeWidth = art.u(2.2f)
         val hipY = y + sw * 1.6f
         c.drawLine(sx(x - sw / 2f), sy(y), sx(x + sw / 2f), sy(y), art.stroke)
         c.drawLine(sx(x), sy(y), sx(x), sy(hipY), art.stroke)
         c.drawLine(sx(x), sy(hipY), sx(x - sw * 0.4f), sy(hipY + sw * 1.7f), art.stroke)
         c.drawLine(sx(x), sy(hipY), sx(x + sw * 0.4f), sy(hipY + sw * 1.7f), art.stroke)
-        art.fill.color = color
+        art.fill.color = art.stroke.color
         c.drawCircle(sx(x), sy(y - sw * 0.55f), sw * 0.35f * s, art.fill)
-        for ((sxw, deg) in listOf(x - sw / 2f to shape.left, x + sw / 2f to shape.right)) {
-            val rad = Math.toRadians(deg.toDouble())
-            c.drawLine(sx(sxw), sy(y), sx(sxw + cos(rad).toFloat() * arm * 0.85f), sy(y - sin(rad).toFloat() * arm * 0.85f), art.stroke)
+        art.stroke.strokeWidth = art.u(3f)
+        for (side in 0..1) {
+            val rad = Math.toRadians((if (side == 0) shape.left else shape.right).toDouble())
+            val from = x + (if (side == 0) -sw else sw) / 2f
+            art.stroke.color = if (if (side == 0) leftOk else rightOk) Art.GOOD else Art.ACCENT
+            c.drawLine(sx(from), sy(y), sx(from + cos(rad).toFloat() * arm), sy(y - sin(rad).toFloat() * arm), art.stroke)
         }
     }
 
@@ -215,6 +227,11 @@ class ShapeShift : MotionGame(
     }
 
     private companion object {
+        /** Match needed to clear a wall. */
+        const val PASS = 0.5f
+        /** Seconds before arrival during which the best match counts. */
+        const val JUDGE_S = 0.4f
+        const val STALE_NANOS = 400_000_000L
         // Player's left arm is shown on the left (mirrored image), so "left" angles point left.
         val SHAPES = listOf(
             Shape("T POSE", 180f, 0f),

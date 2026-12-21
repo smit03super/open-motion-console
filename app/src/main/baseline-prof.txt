@@ -1,0 +1,3 @@
+# Everything of ours runs per camera frame or per display frame, or at startup.
+HSPLdev/openmotion/console/**->**(**)**
+Ldev/openmotion/console/**;

@@ -9,15 +9,19 @@ import kotlin.math.atan2
 import kotlin.math.max
 import kotlin.math.sqrt
 
-/** Lanterns arc up from below; swipe through them. Thunder orbs cost points. */
+/**
+ * Lanterns arc up from below; swipe through them. Letting one fall breaks the combo; thunder orbs
+ * cost points. Two players share the sky, with equal numbers launched at each.
+ */
 class LanternSlash : MotionGame(
     id = "lantern_slash",
     title = "Lantern Slash",
     tagline = "Swipe through flying lanterns",
     howTo = "Swipe fast through lanterns. Avoid the thunder orbs.",
+    theme = Color.rgb(249, 115, 22),
 ) {
     private class Target(
-        val thunder: Boolean, val r: Float, val variant: Int,
+        val owner: Int, val thunder: Boolean, val r: Float, val variant: Int,
         var x: Float, var y: Float, var vx: Float, var vy: Float, val spin: Float,
     ) {
         var angle = 0f
@@ -33,32 +37,44 @@ class LanternSlash : MotionGame(
     private val targets = ArrayList<Target>()
     private val halves = ArrayList<Half>()
     private var spawnTimer = 0f
-    private var sliced = 0
+    private var nextOwner = 0
 
     override fun onRoundStart() {
         targets.clear()
         halves.clear()
         spawnTimer = 0.4f
-        sliced = 0
+        nextOwner = 0
     }
 
     override fun onTick(dt: Float) {
         spawnTimer -= dt
-        if (spawnTimer <= 0f) {
+        // Stop early enough that everything launched can still be sliced.
+        if (spawnTimer <= 0f && timeLeft > 1.5f) {
             val progress = (elapsed / roundSeconds).coerceIn(0f, 1f)
-            val crowd = 1f + 0.5f * (max(players.size, 1) - 1)
-            spawnTimer = (1.1f - 0.6f * progress) / crowd
-            val count = 1 + rng.nextInt(1 + (progress * 2.5f).toInt())
-            for (i in 0 until count) launch(thunder = i > 0 && rng.nextFloat() < 0.07f + 0.1f * progress)
+            val pace = when (level) { Level.EASY -> 1.3f; Level.NORMAL -> 1f; Level.HARD -> 0.8f }
+            spawnTimer = (1.15f - 0.55f * progress) * pace
+            val most = when (level) { Level.EASY -> 1.5f; Level.NORMAL -> 2f; Level.HARD -> 3f }
+            val count = 1 + rng.nextInt(1 + (progress * most).toInt())
+            val thunderShare = when (level) { Level.EASY -> 0.05f; Level.NORMAL -> 0.1f; Level.HARD -> 0.15f } * (1f + progress)
+            repeat(count * playerCount) {
+                launch(nextOwner, thunder = false)
+                nextOwner = (nextOwner + 1) % playerCount
+            }
+            if (rng.nextFloat() < thunderShare) launch(rng.nextInt(playerCount), thunder = true)
         }
-        val it = targets.iterator()
-        while (it.hasNext()) {
-            val t = it.next()
+        targets.removeAll { t ->
             t.vy += GRAVITY * dt
             t.x += t.vx * dt
             t.y += t.vy * dt
             t.angle += t.spin * dt
-            if ((t.vy > 0f && t.y > 1f + t.r + 0.05f) || t.x < -0.3f || t.x > aspect + 0.3f) it.remove()
+            val fell = t.vy > 0f && t.y > 1f + t.r + 0.05f
+            if (fell && !t.thunder) {
+                val p = score(t.owner)
+                p.misses++
+                if (p.combo >= 2) popup(t.x, 0.95f, "COMBO LOST", Art.BAD, 3f)
+                p.combo = 0
+            }
+            fell
         }
         val hi = halves.iterator()
         while (hi.hasNext()) {
@@ -76,18 +92,19 @@ class LanternSlash : MotionGame(
         targets.clear()
     }
 
-    private fun launch(thunder: Boolean) {
-        val b = anyBody()
+    private fun launch(owner: Int, thunder: Boolean) {
+        val b = body(owner)
+        val reach = reach(owner)
         val r = if (thunder) 0.058f else 0.065f
-        val spread = b.reach * 1.3f
+        val spread = reach * 1.3f
         val x0 = (b.cx + (rng.nextFloat() * 2f - 1f) * spread).coerceIn(0.1f * aspect, 0.9f * aspect)
         val y0 = 1f + r
         // Apex between overhead and chest height of the player.
-        val apex = (b.shoulderY - b.reach * 0.7f + rng.nextFloat() * b.reach).coerceIn(0.12f, 0.6f)
+        val apex = (b.shoulderY - reach * 0.7f + rng.nextFloat() * reach).coerceIn(0.22f, 0.6f)
         val vy = -sqrt(2f * GRAVITY * (y0 - apex))
         val flight = -vy / GRAVITY
-        val xApex = (b.cx + (rng.nextFloat() * 2f - 1f) * b.reach).coerceIn(0.1f * aspect, 0.9f * aspect)
-        targets.add(Target(thunder, r, rng.nextInt(COLORS.size), x0, y0, (xApex - x0) / flight, vy, (rng.nextFloat() - 0.5f) * 3f))
+        val xApex = (b.cx + (rng.nextFloat() * 2f - 1f) * reach).coerceIn(0.1f * aspect, 0.9f * aspect)
+        targets.add(Target(owner, thunder, r, rng.nextInt(COLORS.size), x0, y0, (xApex - x0) / flight, vy, (rng.nextFloat() - 0.5f) * 3f))
     }
 
     override fun onSwipe(slot: Int, side: Int, x0: Float, y0: Float, x1: Float, y1: Float, speed: Float) {
@@ -106,7 +123,6 @@ class LanternSlash : MotionGame(
                 continue
             }
             hit(slot, 10, t.x, t.y)
-            sliced++
             count++
             val nx = -dy / len
             val ny = dx / len
@@ -124,9 +140,12 @@ class LanternSlash : MotionGame(
         }
     }
 
-    override fun hudExtra() = "Sliced $sliced"
+    override fun hudExtra(): String {
+        val sliced = players.sumOf { it.hits }
+        return hudText(sliced) { "Sliced $sliced" }
+    }
 
-    override fun resultDetail(p: PlayerScore) = "${p.hits} sliced, best combo ${p.bestCombo}"
+    override fun resultDetail(p: PlayerScore) = "${p.hits} sliced, ${p.misses} dropped, best combo ${p.bestCombo}"
 
     override fun drawWorld(c: Canvas, art: Art) {
         for (t in targets) {

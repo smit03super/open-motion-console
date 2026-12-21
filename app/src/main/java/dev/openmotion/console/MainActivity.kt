@@ -47,6 +47,8 @@ class MainActivity : ComponentActivity(), Shell.Host {
     @Volatile private var failedConfig: TrackerConfig? = null
     @Volatile private var processorLabel = "-"
     private var trackerGeneration = 0
+    /** People to follow right now: one in menus, the lobby's choice in games. */
+    @Volatile private var trackedPlayers = 1
     @Volatile private var lastPose: PoseFrame? = null
     private val cameraFps = RateCounter()
     private val trackingFps = RateCounter()
@@ -73,7 +75,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
         settings = Settings(this)
         audio = Audio().apply { enabled = settings.sound }
         scoreboard = Scoreboard(this)
-        shell = Shell(scoreboard, audio, ui, this)
+        shell = Shell(scoreboard, Profiles(this), audio, ui, this)
 
         preview = PreviewView(this).apply {
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
@@ -117,6 +119,8 @@ class MainActivity : ComponentActivity(), Shell.Host {
 
     override fun onDestroy() {
         ui.removeCallbacksAndMessages(null)
+        view.release()
+        shell.release()
         camera.post { tracker?.close(); tracker = null }
         camera.release()
         audio.release()
@@ -148,18 +152,17 @@ class MainActivity : ComponentActivity(), Shell.Host {
 
     /** Picks the model for the current settings; the camera thread swaps trackers on its next frame. */
     private fun rebuildTracker() {
-        val players = settings.players
-        val model = when {
-            players > 1 -> PoseModel.MULTI
-            settings.accurateModel -> PoseModel.THUNDER
-            else -> PoseModel.LIGHTNING
-        }
+        val model = modelFor(trackedPlayers)
         failedConfig = null
         lastPose = null
         view.pose = null
-        view.statusMessage = "Loading pose model..."
-        trackerConfig = TrackerConfig(model, settings.processor, settings.smoothing, players, ++trackerGeneration)
+        view.statusMessage = LOADING
+        trackerConfig = TrackerConfig(model, settings.processor, settings.smoothing, ++trackerGeneration)
     }
+
+    /** Two players always use the fast model: two passes of the accurate one would halve the frame rate. */
+    private fun modelFor(players: Int) =
+        if (settings.accurateModel && players == 1) PoseModel.THUNDER else PoseModel.LIGHTNING
 
     /** Analysis thread: track the frame and publish the pose. */
     private fun onCameraFrame(frame: CameraController.CameraFrame) {
@@ -173,12 +176,13 @@ class MainActivity : ComponentActivity(), Shell.Host {
                 t = MoveNetTracker(applicationContext, config)
                 tracker = t
             }
+            t.players = trackedPlayers
             val pose = t.process(frame.rgba, frame.captureNanos, frame.mirror)
             if (processorLabel != t.processorLabel) {
                 processorLabel = t.processorLabel
                 AppLog.i("Tracker ${config.model.label} on $processorLabel")
             }
-            if (view.statusMessage == "Loading pose model...") view.statusMessage = null
+            if (view.statusMessage == LOADING) view.statusMessage = null
             view.imageWidth = frame.rgba.width
             view.imageHeight = frame.rgba.height
             trackingFps.tick()
@@ -204,62 +208,69 @@ class MainActivity : ComponentActivity(), Shell.Host {
                 view.renderFps(), cameraFps.rate(), fps, trackingFps.rate(),
             ),
             if (f != null) {
-                "Prep ${f.prepMs} | Inference ${f.inferenceMs} | Camera-to-pose ${f.latencyMs} | Pose-to-draw ${view.poseToDrawMs} ms"
+                "Inference ${f.inferenceMs} | Camera-to-pose ${f.latencyMs} | Pose-to-draw ${view.poseToDrawMs} ms"
             } else {
                 "Inference -"
             },
-            "$model | $processorLabel | Players ${f?.players?.size ?: 0}/${settings.players} | ${camera.active ?: "Camera -"}",
+            "$model | $processorLabel | Players ${f?.players?.size ?: 0}/$trackedPlayers | ${camera.active ?: "Camera -"}",
         )
     }
 
     // ---- Settings (Shell.Host) ----
 
-    override fun roundSeconds(): Int = settings.roundSeconds
+    override val roundSeconds: Int get() = settings.roundSeconds
+    override val beatOffsetMs: Int get() = settings.beatOffsetMs
+    override var players: Int by settings::players
+    override var level: MotionGame.Level by settings::level
+
+    override fun trackPlayers(count: Int) {
+        if (count == trackedPlayers) return
+        val modelChanges = modelFor(count) != modelFor(trackedPlayers)
+        trackedPlayers = count
+        if (modelChanges && trackerConfig != null) rebuildTracker()
+    }
 
     override fun settingsRows(): List<Shell.SettingRow> = listOf(
-        Shell.SettingRow("Camera: ${if (settings.facing == CameraFacing.FRONT) "Front" else "Back"}", cycles = true) {
+        Shell.SettingRow("Camera", if (settings.facing == CameraFacing.FRONT) "Front" else "Back") {
             settings.facing = if (settings.facing == CameraFacing.FRONT) CameraFacing.BACK else CameraFacing.FRONT
             startCamera()
         },
-        Shell.SettingRow("Players: ${settings.players}", cycles = true) { d ->
-            settings.players = (settings.players - 1 + d).mod(Settings.MAX_PLAYERS) + 1
-            rebuildTracker()
+        Shell.SettingRow("Round length", "${settings.roundSeconds} s") { d ->
+            settings.roundSeconds = Settings.ROUND_CHOICES.step(settings.roundSeconds, d)
         },
-        Shell.SettingRow("Round length: ${settings.roundSeconds} s", cycles = true) { d ->
-            val choices = Settings.ROUND_CHOICES
-            settings.roundSeconds = choices[(choices.indexOf(settings.roundSeconds) + d).mod(choices.size)]
-        },
-        Shell.SettingRow("Sound: ${onOff(settings.sound)}", cycles = true) {
+        Shell.SettingRow("Sound", onOff(settings.sound)) {
             settings.sound = !settings.sound
             audio.enabled = settings.sound
         },
-        Shell.SettingRow("Tracking model: ${if (settings.accurateModel) "Accurate" else "Fast"}", cycles = true) {
+        Shell.SettingRow("Beat sync (raise if blocks come before the beat)", "${settings.beatOffsetMs} ms") { d ->
+            settings.beatOffsetMs = Settings.BEAT_OFFSETS.step(settings.beatOffsetMs, d)
+        },
+        Shell.SettingRow("One-player tracking", if (settings.accurateModel) "Accurate" else "Fast") {
             settings.accurateModel = !settings.accurateModel
             rebuildTracker()
         },
-        Shell.SettingRow("Processor: ${settings.processor.name.lowercase().replaceFirstChar { it.uppercase() }}", cycles = true) { d ->
-            val all = Processor.values()
-            settings.processor = all[(settings.processor.ordinal + d).mod(all.size)]
+        Shell.SettingRow("Processor", settings.processor.name.lowercase().replaceFirstChar { it.uppercase() }) { d ->
+            settings.processor = Processor.values().asList().step(settings.processor, d)
             rebuildTracker()
         },
-        Shell.SettingRow("Smoothing: ${onOff(settings.smoothing)}", cycles = true) {
+        Shell.SettingRow("Smoothing", onOff(settings.smoothing)) {
             settings.smoothing = !settings.smoothing
             rebuildTracker()
         },
-        Shell.SettingRow("Camera image: ${onOff(settings.showCamera)}", cycles = true) {
+        Shell.SettingRow("Camera image", onOff(settings.showCamera)) {
             settings.showCamera = !settings.showCamera
             preview.visibility = if (settings.showCamera) View.VISIBLE else View.INVISIBLE
             startCamera()
         },
-        Shell.SettingRow("Stats overlay: ${onOff(settings.showHud)}", cycles = true) {
+        Shell.SettingRow("Stats overlay", onOff(settings.showHud)) {
             settings.showHud = !settings.showHud
             view.showHud = settings.showHud
         },
-        Shell.SettingRow("Re-measure tracker speed", cycles = false) {
+        Shell.SettingRow("Re-measure tracker speed", null) {
             TrackerTuning.clear(this)
             rebuildTracker()
         },
-        Shell.SettingRow(if (resetArmed) "Reset all scores: press again to confirm" else "Reset all scores", cycles = false) {
+        Shell.SettingRow(if (resetArmed) "Reset all scores: press again to confirm" else "Reset all scores", null) {
             if (resetArmed) {
                 scoreboard.clear()
                 resetArmed = false
@@ -268,10 +279,13 @@ class MainActivity : ComponentActivity(), Shell.Host {
                 ui.postDelayed({ resetArmed = false }, 4000)
             }
         },
-        Shell.SettingRow("Share logs", cycles = false) {
+        Shell.SettingRow("Share logs", null) {
             shareText("Open Motion logs", DeviceInfo.summary(this) + "\n\n" + AppLog.dump())
         },
     )
+
+    /** The entry [d] steps after [current], wrapping around. */
+    private fun <T> List<T>.step(current: T, d: Int): T = this[(indexOf(current) + d).mod(size)]
 
     // ---- Input ----
 
@@ -357,5 +371,6 @@ class MainActivity : ComponentActivity(), Shell.Host {
 
     private companion object {
         const val AXIS_ON = 0.6f
+        const val LOADING = "Loading pose model..."
     }
 }

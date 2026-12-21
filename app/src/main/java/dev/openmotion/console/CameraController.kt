@@ -32,7 +32,8 @@ import kotlin.math.atan
 
 /**
  * Picks the widest-angle camera for the requested side and binds two streams:
- * - Preview (up to 1080p, 16:9) straight to the screen through the GPU compositor: no CPU copies.
+ * - Preview (720p, 16:9) straight to the screen through the GPU compositor: no CPU copies. 720p rather
+ *   than 1080p leaves more GPU and memory bandwidth for pose tracking, which shares that GPU.
  * - Analysis (640x360 RGBA, 16:9, latest frame only) for pose tracking on a dedicated thread.
  * Both are 16:9 so they show the same field of view; the overlay maps landmarks with a center crop
  * that matches PreviewView's FILL_CENTER.
@@ -61,7 +62,6 @@ class CameraController(
             r.run()
         }, "camera-analysis")
     }
-    @Volatile private var sensorClockIsRealtime = false
     @Volatile var active: CameraDesc? = null
         private set
     /** Frame-rate range the session asked for, for the HUD and logs. */
@@ -126,14 +126,12 @@ class CameraController(
             .setResolutionSelector(selector16x9(Size(640, 360)))
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-        val previewBuilder = Preview.Builder().setResolutionSelector(selector16x9(Size(1920, 1080)))
+        val previewBuilder = Preview.Builder().setResolutionSelector(selector16x9(Size(1280, 720)))
         if (range != null) {
             Camera2Interop.Extender(analysisBuilder).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
             Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
         }
         val analysis = analysisBuilder.build()
-        sensorClockIsRealtime = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
-            CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
         analysis.setAnalyzer(executor) { proxy -> handle(proxy) }
 
         if (previewSurface != null) {
@@ -172,9 +170,21 @@ class CameraController(
         return CameraDesc(c2.cameraId, facing, fov)
     }
 
+    /**
+     * True capture time on the elapsedRealtime clock. Sensors stamp frames with either that clock or
+     * System.nanoTime() (which stops in deep sleep) and do not always say which, so the one that
+     * gives a plausible age wins. Falls back to the arrival time.
+     */
+    private fun captureTime(sensorNanos: Long): Long {
+        val now = SystemClock.elapsedRealtimeNanos()
+        val realtimeAge = now - sensorNanos
+        if (realtimeAge in 0..MAX_FRAME_AGE_NANOS) return sensorNanos
+        val uptimeAge = System.nanoTime() - sensorNanos
+        return if (uptimeAge in 0..MAX_FRAME_AGE_NANOS) now - uptimeAge else now
+    }
+
     private fun handle(proxy: ImageProxy) {
-        // Sensor timestamp (true capture time) when its clock is comparable to ours.
-        val captureNanos = if (sensorClockIsRealtime) proxy.imageInfo.timestamp else SystemClock.elapsedRealtimeNanos()
+        val captureNanos = captureTime(proxy.imageInfo.timestamp)
         try {
             val rotation = proxy.imageInfo.rotationDegrees
             val plane = proxy.planes[0]
@@ -205,5 +215,9 @@ class CameraController(
     fun release() {
         runCatching { ProcessCameraProvider.getInstance(activity).get().unbindAll() }
         executor.shutdown()
+    }
+
+    private companion object {
+        const val MAX_FRAME_AGE_NANOS = 500_000_000L
     }
 }

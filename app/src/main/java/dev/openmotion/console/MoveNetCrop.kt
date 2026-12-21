@@ -20,6 +20,17 @@ object MoveNetKeypoints {
     val TO_POSE33 = intArrayOf(0, 2, 5, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28)
 
     private val HIDDEN = Joint(0f, 0f, 0f)
+    private const val LEFT_ELBOW_33 = 13
+    private const val RIGHT_ELBOW_33 = 14
+    /** Wrist to mid-hand, as a share of the forearm. */
+    private const val HAND_SHARE = 0.3f
+    private const val ELBOW_SEEN = 0.3f
+
+    /** The model stops at the wrist; carry on along the forearm to where the hand is. */
+    private fun hand(elbow: Joint, wrist: Joint): Joint {
+        if (elbow.visibility < ELBOW_SEEN) return wrist
+        return Joint(wrist.x + (wrist.x - elbow.x) * HAND_SHARE, wrist.y + (wrist.y - elbow.y) * HAND_SHARE, wrist.visibility)
+    }
 
     /**
      * 17 points ([k] holds y, x, score from [base]; image-normalized) -> the 33-point layout.
@@ -33,6 +44,8 @@ object MoveNetKeypoints {
             val x = k[base + i * 3 + 1]
             joints[TO_POSE33[i]] = Joint(if (mirror) 1f - x else x, y, k[base + i * 3 + 2])
         }
+        joints[PoseTopology.LEFT_HAND] = hand(joints[LEFT_ELBOW_33], joints[PoseTopology.LEFT_WRIST])
+        joints[PoseTopology.RIGHT_HAND] = hand(joints[RIGHT_ELBOW_33], joints[PoseTopology.RIGHT_WRIST])
         return joints
     }
 }
