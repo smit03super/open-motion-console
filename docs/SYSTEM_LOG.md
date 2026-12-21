@@ -295,3 +295,19 @@ that ignores manual requests. Not tried on a real camera.
 **Open issues**
 - Does the S8 rear camera accept manual exposure, and is the picture bright enough? The "Shutter" stat answers it.
 - Two-player frame rate on the S8 is still unmeasured.
+
+---
+
+## 2026-12-21: Minified release APK
+
+**Build 13** (hardware pass): CI passed; no device results yet. There is no build 12 from this branch.
+
+**Changed**: the user's request arrived in two fragments ("Put min for apk if", "Ci"), read as "minify the APK in CI".
+Release builds now use R8 and resource shrinking. App code 7.5 MB -> 1.1 MB, APK 29.6 MB -> 27.2 MB. Names are not
+obfuscated, so shared crash reports stay readable.
+
+**Checks**: 43 unit tests pass (they run the unminified variant). In the minified APK, all TensorFlow Lite classes,
+all 69 native methods and every class named in the manifest are still present. Not run on a device.
+
+**Open issues**: the two pose models are 17.3 MB of the 27.2 MB. Removing Thunder ("Accurate") would save 12.6 MB;
+waiting for the user's answer.

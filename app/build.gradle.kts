@@ -41,7 +41,12 @@ android {
         getByName("debug") { signingConfig = signing }
         // What users install. Not debuggable: Android runs debuggable apps without most of its
         // compiler optimizations, which costs tracking and drawing time on every frame.
-        getByName("release") { signingConfig = signing }
+        getByName("release") {
+            signingConfig = signing
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
     }
 
     compileOptions {

@@ -42,7 +42,8 @@ device test results the user reported, decisions made, and open issues. Read it 
 - Crash report saved to disk and shown on next launch; "Share logs" from an in-memory ring buffer.
 - CI: `.github/workflows/build.yml` builds on every push to main, downloads
   the two MoveNet `.tflite` models into assets, runs the unit tests, builds the **release** variant
-  (not debuggable: debuggable APKs run much slower), signs with a dev key kept in the Actions cache,
+  (not debuggable: debuggable APKs run much slower; R8 removes unused code but keeps names, see
+  `app/proguard-rules.pro`: anything native code or reflection looks up by name needs a keep rule there), signs with a dev key kept in the Actions cache,
   and publishes a GitHub Release `build-N` with `OpenMotion-N.apk`.
 
 - Tests: `ScreensTest` plays every game with simulated bodies and draws all screens with real Skia
