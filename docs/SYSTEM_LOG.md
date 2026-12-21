@@ -271,3 +271,44 @@ each their own slot back after crossing. Overlapping people drop to one player f
 **Open issues**
 - Two-player frame rate on the S8 is still unmeasured. Needed: the stats lines during a two-player round,
   which name the mode ("GPU + CPU x2", "x2 in turn" or "taking turns").
+
+---
+
+## 2026-12-21: Two-player speed, hand ownership, alignment, game feedback
+
+**User report (build 11, no HUD numbers)**: two-player lag still very high; hands sometimes do not line
+up with the right person's hands; Pulse Blades too hard because blocks must be hit exactly where they
+line up; Shape Shift needs more pose variety.
+
+**Changes**
+- Tracking engines: CPU engines now run int8 MoveNet (Lightning and Thunder, from TF Hub), GPU keeps
+  float16. The second player's engine is always CPU, so two-player mode gets the int8 speed-up. Engine
+  accepts uint8/int8/float32 tensors; an int8 model that fails to load or self-test falls back to float16.
+  HUD labels say "CPU int8".
+- CI: downloads the int8 models (optional) and `tools/check_models.py` loads every model and runs a
+  blank frame before building. A broken float16 model fails the build; a broken int8 one is removed.
+- Two players: each pass greys out the other player's torso (unless the torsos overlap), and
+  `SubjectTracking.resolveLimbs` drops elbows/wrists out of a person's reach and gives a spot both
+  passes claim to the person whose shoulder is nearer.
+- Alignment: Preview and ImageAnalysis bound in one `UseCaseGroup` with the PreviewView's `ViewPort`;
+  landmarks are normalized to the analysis crop rect, so overlay and camera image share one field of view.
+  Camera rebinds after layout and when a DeX window is resized.
+- Prediction cut back so hands do not run ahead of the camera picture: smoother lead 45 -> 30 ms;
+  render extrapolation only bridges time since the last pose (no extra display lead), max 40 ms.
+- Pulse Blades: blocks can be cut anywhere along their flight (where drawn or at their target) from
+  ~55-60% of the flight (0.45 s on Hard) until just after the beat; closing-frame cue removed; cutting
+  near the beat gives PERFECT (100) instead of NICE (80).
+- Shape Shift: segment-based poses (straight arms, upper arm + forearm, torso lean, thighs), 23 poses in
+  three tiers unlocked over the round; leg segments are only judged while the camera sees the legs;
+  no repeats among the last four.
+- Removed a stray `.kotlin/errors` log from the repo.
+
+**Builds**
+- Build 12: failed at the new model check (Thunder float16 gives points slightly outside 0..1 on a blank frame).
+- Build 14: check loosened to -0.5..1.5; CI passed (tests + release), int8 models shipped. APK 39.6 MB.
+
+**Open issues**
+- Not measured on the S8: two-player fps with int8 (HUD should read "GPU + CPU int8 x2"), and whether
+  int8 accuracy is good enough for slicing. If hands jitter more, the second engine can go back to float16.
+- Viewport binding unverified in DeX; if the camera fails to start, the fallback binds without it.
+- New Shape Shift poses (hands on head/hips, leans) have guessed angles; tune tolerances from play tests.
