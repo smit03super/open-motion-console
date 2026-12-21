@@ -57,7 +57,7 @@ class MoveNetCropTest {
             src[o + 3] = -1
         }
         val out = ByteArray(192 * 192 * 3)
-        FrameSampler.sample(src, w * 4, w, h, MoveNetCrop.full(w, h), 192, 192, out)
+        FrameSampler().sample(src, w * 4, w, h, MoveNetCrop.full(w, h), 192, 192, out)
         // Top row is padding (4:3 image in a square), center is the image center.
         assertEquals(0, out[0].toInt())
         val center = (96 * 192 + 96) * 3
@@ -77,5 +77,21 @@ class MoveNetCropTest {
         assertEquals(raw.y, mirrored.y, 0f)
         assertEquals(0.8f, mirrored.visibility, 1e-6f)
         assertEquals(0f, MoveNetKeypoints.toJoints(kp, 0, true)[PoseTopology.COUNT - 1].visibility, 0f)
+    }
+
+    @Test
+    fun reusedSamplerMatchesFreshSamplerAcrossCrops() {
+        val w = 64
+        val h = 48
+        val src = ByteArray(w * h * 4) { (it * 31 % 251).toByte() }
+        val crops = listOf(MoveNetCrop.full(w, h), CropRegion(0.1f, 0.2f, 0.5f, 0.375f), CropRegion(-0.2f, 0.5f, 0.8f, 0.6f))
+        val reused = FrameSampler()
+        for (crop in crops) {
+            val a = ByteArray(32 * 32 * 3)
+            val b = ByteArray(32 * 32 * 3)
+            reused.sample(src, w * 4, w, h, crop, 32, 32, a)
+            FrameSampler().sample(src, w * 4, w, h, crop, 32, 32, b)
+            org.junit.Assert.assertArrayEquals(b, a)
+        }
     }
 }

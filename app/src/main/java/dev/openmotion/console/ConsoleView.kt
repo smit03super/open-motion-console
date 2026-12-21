@@ -26,6 +26,15 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
     @Volatile var statusMessage: String? = null
     @Volatile var menu: MenuState? = null
     @Volatile private var menuRects: List<RectF> = emptyList()
+    private var menuW = 0f
+    private var menuH = 0f
+    /** Time from landmarks being ready to the first frame that draws them (render thread writes). */
+    @Volatile var poseToDrawMs = 0L
+        private set
+    private var lastDrawnPose: PoseFrame? = null
+    private var hudCache: List<String>? = null
+    private var hudWidest = 0f
+    private var hudTextSize = 0f
 
     private val renderFps = RateCounter()
     @Volatile private var running = false
@@ -93,6 +102,10 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
     private fun draw(c: Canvas, w: Float, h: Float) {
         c.drawColor(Color.BLACK)
         val frame = pose
+        if (frame != null && frame !== lastDrawnPose) {
+            lastDrawnPose = frame
+            poseToDrawMs = (SystemClock.elapsedRealtimeNanos() - frame.timestampNanos) / 1_000_000
+        }
         val bitmap = cameraFrame
         val imgW = (frame?.imageWidth ?: bitmap?.width ?: 640).toFloat()
         val imgH = (frame?.imageHeight ?: bitmap?.height ?: 480).toFloat()
@@ -130,7 +143,7 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
         if (status != null) drawCentered(c, status, w / 2f, h * 0.9f, unit)
 
         val m = menu
-        if (m != null) drawMenu(c, m, w, h, unit) else menuRects = emptyList()
+        if (m != null) drawMenu(c, m, w, h, unit) else if (menuRects.isNotEmpty()) menuRects = emptyList()
     }
 
     private fun drawPlayer(c: Canvas, p: PlayerPose, unit: Float) {
@@ -153,10 +166,16 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
     }
 
     private fun drawHud(c: Canvas, unit: Float) {
-        val lines = listOf(String.format(java.util.Locale.US, "Render %.0f fps", renderFps.rate())) + hudLines
+        val lines = hudLines
+        if (lines.isEmpty()) return
+        // Lines are rebuilt by the activity a few times a second; measure only when they change.
+        if (lines !== hudCache || textPaint.textSize != hudTextSize) {
+            hudCache = lines
+            hudTextSize = textPaint.textSize
+            hudWidest = lines.maxOf { textPaint.measureText(it) }
+        }
         val lineH = textPaint.textSize * 1.35f
-        val widest = lines.maxOf { textPaint.measureText(it) }
-        c.drawRoundRect(unit, unit, unit * 3 + widest, unit * 2 + lineH * lines.size, unit, unit, panelPaint)
+        c.drawRoundRect(unit, unit, unit * 3 + hudWidest, unit * 2 + lineH * lines.size, unit, unit, panelPaint)
         lines.forEachIndexed { i, line ->
             c.drawText(line, unit * 2, unit + lineH * (i + 1), textPaint)
         }
@@ -178,11 +197,18 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
         c.drawRoundRect(left, top, left + panelW, top + panelH, unit * 2, unit * 2, panelPaint)
         c.drawText(m.title, left + unit * 3, top + rowH * 0.7f, textPaint)
 
-        val rects = ArrayList<RectF>(m.items.size)
+        // Row rectangles only change with the item count or screen size.
+        if (menuRects.size != m.items.size || menuW != w || menuH != h) {
+            menuRects = List(m.items.size) { i ->
+                val rowTop = top + rowH * (i + 1)
+                RectF(left + unit, rowTop, left + panelW - unit, rowTop + rowH - unit)
+            }
+            menuW = w
+            menuH = h
+        }
+        val rects = menuRects
         m.items.forEachIndexed { i, item ->
-            val rowTop = top + rowH * (i + 1)
-            val rect = RectF(left + unit, rowTop, left + panelW - unit, rowTop + rowH - unit)
-            rects.add(rect)
+            val rect = rects[i]
             if (i == m.selected) {
                 c.drawRoundRect(rect, unit, unit, highlightPaint)
                 textPaint.color = Color.BLACK
@@ -190,7 +216,6 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
             c.drawText(item, rect.left + unit * 2, rect.centerY() + textPaint.textSize * 0.35f, textPaint)
             textPaint.color = Color.WHITE
         }
-        menuRects = rects
         textPaint.textSize = unit * 3.2f
     }
 

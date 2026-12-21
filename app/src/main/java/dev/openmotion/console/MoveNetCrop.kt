@@ -91,25 +91,30 @@ object MoveNetCrop {
     private const val MIN_HALF_PX = 24f
 }
 
-/** Bilinear crop-and-resize from an RGBA frame into packed RGB bytes. Pure, so it can be unit tested. */
-object FrameSampler {
+/**
+ * Bilinear crop-and-resize from an RGBA frame into packed RGB bytes. Column tables are reused and
+ * only rebuilt when the crop or sizes change, so steady-state sampling allocates nothing.
+ * Not thread-safe: one instance per tracker.
+ */
+class FrameSampler {
+    private var x0 = IntArray(0)
+    private var x1 = IntArray(0)
+    private var wx = IntArray(0)
+    private var colOk = BooleanArray(0)
+    private var tableCrop: CropRegion? = null
+    private var tableW = -1
+    private var tableOutW = -1
+
     /**
      * [src] is RGBA with [stride] bytes per row. Samples outside the image are black.
      * [dst] receives outW * outH * 3 bytes.
      */
     fun sample(src: ByteArray, stride: Int, w: Int, h: Int, crop: CropRegion, outW: Int, outH: Int, dst: ByteArray) {
-        val x0 = IntArray(outW)
-        val x1 = IntArray(outW)
-        val wx = IntArray(outW)
-        val colOk = BooleanArray(outW)
-        for (ox in 0 until outW) {
-            val px = (crop.xMin + (ox + 0.5f) / outW * crop.width) * w - 0.5f
-            colOk[ox] = px > -1f && px < w.toFloat()
-            val f = floor(px)
-            wx[ox] = ((px - f) * 256f).toInt()
-            x0[ox] = f.toInt().coerceIn(0, w - 1)
-            x1[ox] = (f.toInt() + 1).coerceIn(0, w - 1)
-        }
+        if (crop != tableCrop || w != tableW || outW != tableOutW) buildColumns(w, crop, outW)
+        val x0 = x0
+        val x1 = x1
+        val wx = wx
+        val colOk = colOk
         var o = 0
         for (oy in 0 until outH) {
             val py = (crop.yMin + (oy + 0.5f) / outH * crop.height) * h - 0.5f
@@ -120,24 +125,50 @@ object FrameSampler {
             }
             val f = floor(py)
             val wy = ((py - f) * 256f).toInt()
+            val iwy = 256 - wy
             val r0 = f.toInt().coerceIn(0, h - 1) * stride
             val r1 = (f.toInt() + 1).coerceIn(0, h - 1) * stride
             for (ox in 0 until outW) {
                 if (!colOk[ox]) {
-                    dst[o++] = 0; dst[o++] = 0; dst[o++] = 0
+                    dst[o] = 0; dst[o + 1] = 0; dst[o + 2] = 0
+                    o += 3
                     continue
                 }
-                val a = r0 + x0[ox] * 4
-                val b = r0 + x1[ox] * 4
-                val c = r1 + x0[ox] * 4
-                val d = r1 + x1[ox] * 4
+                val a = r0 + x0[ox]
+                val b = r0 + x1[ox]
+                val c = r1 + x0[ox]
+                val d = r1 + x1[ox]
                 val fx = wx[ox]
+                val ifx = 256 - fx
                 for (ch in 0 until 3) {
-                    val top = (src[a + ch].toInt() and 255) * (256 - fx) + (src[b + ch].toInt() and 255) * fx
-                    val bot = (src[c + ch].toInt() and 255) * (256 - fx) + (src[d + ch].toInt() and 255) * fx
-                    dst[o++] = ((top.toLong() * (256 - wy) + bot.toLong() * wy) shr 16).toByte()
+                    val top = (src[a + ch].toInt() and 255) * ifx + (src[b + ch].toInt() and 255) * fx
+                    val bot = (src[c + ch].toInt() and 255) * ifx + (src[d + ch].toInt() and 255) * fx
+                    // 8.8 x 8.8 fixed point: max 255 * 256 * 256 fits in an Int.
+                    dst[o + ch] = ((top * iwy + bot * wy) ushr 16).toByte()
                 }
+                o += 3
             }
         }
+    }
+
+    /** Per output column: byte offsets of the two source pixels and the 8-bit blend weight. */
+    private fun buildColumns(w: Int, crop: CropRegion, outW: Int) {
+        if (x0.size != outW) {
+            x0 = IntArray(outW)
+            x1 = IntArray(outW)
+            wx = IntArray(outW)
+            colOk = BooleanArray(outW)
+        }
+        for (ox in 0 until outW) {
+            val px = (crop.xMin + (ox + 0.5f) / outW * crop.width) * w - 0.5f
+            colOk[ox] = px > -1f && px < w.toFloat()
+            val f = floor(px)
+            wx[ox] = ((px - f) * 256f).toInt()
+            x0[ox] = f.toInt().coerceIn(0, w - 1) * 4
+            x1[ox] = (f.toInt() + 1).coerceIn(0, w - 1) * 4
+        }
+        tableCrop = crop
+        tableW = w
+        tableOutW = outW
     }
 }
