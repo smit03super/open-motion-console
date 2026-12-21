@@ -17,21 +17,29 @@ device test results the user reported, decisions made, and open issues. Read it 
   AGP 8.7.3, Kotlin 2.0.21, CameraX 1.4.1, TensorFlow Lite 2.16.1 (MoveNet).
 - Camera: CameraX Preview (up to 1080p, 16:9) shown by PreviewView (GPU composited, no CPU copy;
   back camera mirrored with scaleX) + ImageAnalysis RGBA 640x360 16:9 for tracking.
-- Analysis -> MoveNetTracker, run synchronously on the camera thread
-  (single-pose Lightning/Thunder with per-frame body re-crop; MultiPose model when players > 1;
-  CPU x4 vs GPU chosen by a startup benchmark) -> One Euro smoothing + stable player slots ->
-  transparent SurfaceView overlay (z-order on top) drawing skeleton, UI shell and games at display
-  rate. Hands are predicted 35 ms ahead and extrapolated per render frame.
-  MoveNet's 17 keypoints are mapped into the 33-point layout.
-- UI (`Shell`): game picker, settings, lasting scoreboard (`Scoreboard`, on-device top 10 per game),
-  pause and results. Controller: d-pad/stick move, Cross select, Circle back, Triangle scores,
-  Options menu/pause. Mouse/touch click. Raised hand held on a button for 1.2 s presses it.
-- Games (`games/`, shared loop `MotionGame`): Pulse Blades (rhythm block cutting, music clock),
-  Lantern Slash, Keeper, Pop Pads, Shape Shift. Sound and music are synthesized (`Audio`, `Synth`).
+- Analysis -> `MoveNetTracker`, run synchronously on the camera thread. Single-pose Lightning/Thunder
+  only, max 2 players. Each player is a `Subject` with a fixed slot and own body crop (P1 searches
+  screen left, P2 right; `SubjectTracking` drops duplicates). Two players = two Lightning passes per
+  frame; a second CPU engine runs one in parallel if a one-time on-device benchmark says it is faster.
+  CPU threads vs GPU also chosen by benchmark. The number of players is set by the lobby
+  (`Shell.Host.trackPlayers`), menus track one person. MoveNet's 17 keypoints map into 33 points.
+- `PlayerSmoother`: One Euro per slot; hands predicted over the measured camera-to-pose latency and
+  extrapolated per render frame. It never assigns slots.
+- `ConsoleView`: transparent SurfaceView overlay drawn once per vsync (Choreographer on its own thread).
+- UI (`Shell`): home, lobby (1/2 players, named `Profiles`, difficulty), rename, settings, scores,
+  pause, results. Buttons register as they draw; d-pad focus is spatial, so new screens need no
+  navigation code. Raised hand held on a button for 1.2 s presses it.
+- Games (`games/`, shared loop `MotionGame`): Pulse Blades, Lantern Slash, Keeper, Pop Pads, Shape
+  Shift. Rounds take a `Setup` (names, level, seconds); every target has an owner; rounds wait for all
+  players to be in view and freeze when nobody is. Sound and music are synthesized (`Audio`, `Synth`).
 - Crash report saved to disk and shown on next launch; "Share logs" from an in-memory ring buffer.
 - CI: `.github/workflows/build.yml` builds on every push to main, downloads
-  the three MoveNet `.tflite` models into assets, signs with a dev key kept in the Actions cache,
+  the two MoveNet `.tflite` models into assets, runs the unit tests, builds the **release** variant
+  (not debuggable: debuggable APKs run much slower), signs with a dev key kept in the Actions cache,
   and publishes a GitHub Release `build-N` with `OpenMotion-N.apk`.
+
+- Tests: `ScreensTest` plays every game with simulated bodies and draws all screens with real Skia
+  (Robolectric); screenshots land in `app/build/screens`. Look at them after UI changes.
 
 ## Target hardware
 - Primary: Samsung Galaxy S8 (SM-G950W, Snapdragon 835, 4 GB, Android 9, no ultrawide)
@@ -60,6 +68,6 @@ device test results the user reported, decisions made, and open issues. Read it 
 
 ## Next milestones
 2-3. Done (slicing game; launcher and five games). Tune difficulty from device play tests.
-4. Calibration (play-area and body-size check), difficulty levels, player count per device,
+4. Calibration (play-area and body-size check),
    optional home-screen/console mode, and a menu item that opens Android's uninstall prompt.
 5. Later: Wi-Fi game-state link to a TV-side renderer for devices without video out.

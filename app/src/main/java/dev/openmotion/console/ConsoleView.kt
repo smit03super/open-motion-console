@@ -6,13 +6,20 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.PorterDuff
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.Process
 import android.os.SystemClock
+import android.view.Choreographer
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
- * Transparent overlay above the camera preview, drawn on its own thread at display rate.
+ * Transparent overlay above the camera preview, drawn on its own thread once per display refresh.
+ * Pacing to vsync (instead of drawing as fast as the buffer queue accepts) keeps finished frames
+ * from queueing up, so the newest pose reaches the screen one to two refreshes sooner.
  * The camera image itself is composited by the GPU underneath (PreviewView), so this view only
  * draws the skeleton, the UI shell and the games.
  */
@@ -34,7 +41,9 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
 
     private val renderFps = RateCounter()
     @Volatile private var running = false
-    private var renderThread: Thread? = null
+    private val renderThread = HandlerThread("render", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+    private val renderHandler = Handler(renderThread.looper)
+    private val onVsync = Choreographer.FrameCallback { frameTimeNanos -> renderFrame(frameTimeNanos) }
 
     private val art = Art()
     private val map = CameraMap()
@@ -59,41 +68,45 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         running = true
-        renderThread = Thread({ renderLoop() }, "render").also { it.start() }
+        renderHandler.post { Choreographer.getInstance().postFrameCallback(onVsync) }
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
 
+    /** Returns only once the render thread has stopped touching the surface. */
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         running = false
-        renderThread?.join(500)
-        renderThread = null
-    }
-
-    private fun renderLoop() {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
-        while (running) {
-            val canvas: Canvas? = try {
-                holder.lockHardwareCanvas()
-            } catch (t: Throwable) {
-                null
-            }
-            if (canvas == null) {
-                Thread.sleep(16)
-                continue
-            }
-            try {
-                draw(canvas, canvas.width.toFloat(), canvas.height.toFloat())
-            } catch (t: Throwable) {
-                AppLog.e("Render failed", t)
-            } finally {
-                holder.unlockCanvasAndPost(canvas)
-            }
-            renderFps.tick()
+        val stopped = CountDownLatch(1)
+        renderHandler.post {
+            Choreographer.getInstance().removeFrameCallback(onVsync)
+            stopped.countDown()
         }
+        stopped.await(500, TimeUnit.MILLISECONDS)
     }
 
-    private fun draw(c: Canvas, w: Float, h: Float) {
+    /** Ends the render thread; the view cannot be used afterwards. */
+    fun release() {
+        running = false
+        renderThread.quitSafely()
+    }
+
+    private fun renderFrame(frameTimeNanos: Long) {
+        if (!running) return
+        Choreographer.getInstance().postFrameCallback(onVsync)
+        val canvas = runCatching { holder.lockHardwareCanvas() }.getOrNull() ?: return
+        // Vsync time on the clock poses use, so motion advances evenly from frame to frame.
+        val now = SystemClock.elapsedRealtimeNanos() - (System.nanoTime() - frameTimeNanos).coerceAtLeast(0L)
+        try {
+            draw(canvas, canvas.width.toFloat(), canvas.height.toFloat(), now)
+        } catch (t: Throwable) {
+            AppLog.e("Render failed", t)
+        } finally {
+            runCatching { holder.unlockCanvasAndPost(canvas) }
+        }
+        renderFps.tick()
+    }
+
+    private fun draw(c: Canvas, w: Float, h: Float, now: Long) {
         c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
         art.setScreenHeight(h)
         val frame = pose
@@ -110,21 +123,21 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
         val dh = imgH * scale
         map.set((w - dw) / 2f / h, (h - dh) / 2f / h, dw / h, dh / h)
 
-        // Soft darkening keeps game art readable over a busy room.
-        art.fill.color = Color.argb(70, 0, 0, 0)
-        c.drawRect(0f, 0f, w, h, art.fill)
+        val shell = shell
+        val inGame = shell?.inGame ?: false
+        if (inGame) {
+            // Soft darkening keeps game art readable over a busy room.
+            art.fill.color = Color.argb(70, 0, 0, 0)
+            c.drawRect(0f, 0f, w, h, art.fill)
+            if (showSkeleton) frame?.players?.forEach { drawPlayer(c, it, h) }
+        }
+        shell?.frame(c, art, w, h, now, frame, map)
+        if (showHud && shell?.showsStats != false) drawHud(c, h)
 
-        if (showSkeleton) frame?.players?.forEach { drawPlayer(c, it, h) }
-
-        shell?.frame(c, art, w, h, frame, map)
-
-        if (showHud) drawHud(c, h)
-        val status = statusMessage
-            ?: if (frame != null && frame.players.isEmpty()) "Step into view: whole body on screen" else null
-        if (status != null) {
+        statusMessage?.let { status ->
             val size = art.u(3.2f)
-            val tw = art.measure(status, size)
-            art.panel(c, w / 2f - tw / 2f - art.u(2f), h * 0.86f - size - art.u(1f), w / 2f + tw / 2f + art.u(2f), h * 0.86f + art.u(1.5f))
+            val half = art.measure(status, size) / 2f + art.u(3f)
+            art.panel(c, w / 2f - half, h * 0.86f - size - art.u(1f), w / 2f + half, h * 0.86f + art.u(1.5f))
             art.center(c, status, w / 2f, h * 0.86f, size)
         }
     }

@@ -15,9 +15,6 @@ object DeviceInfo {
         return info.totalMem / GIB
     }
 
-    /** Conservative default: 4 GB devices (e.g. Tab S6 Lite) start with 1 player. */
-    fun defaultPlayerCount(context: Context): Int = if (totalRamGb(context) >= 7.5) 2 else 1
-
     fun summary(context: Context): String {
         val version = runCatching {
             @Suppress("DEPRECATION")

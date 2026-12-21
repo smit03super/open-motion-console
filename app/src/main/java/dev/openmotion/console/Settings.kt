@@ -6,16 +6,24 @@ enum class CameraFacing { FRONT, BACK }
 
 class Settings(context: Context) {
     private val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-    private val defaultPlayers = DeviceInfo.defaultPlayerCount(context)
 
     var facing: CameraFacing
         get() = runCatching { CameraFacing.valueOf(prefs.getString(KEY_FACING, null) ?: "") }
             .getOrDefault(CameraFacing.FRONT)
         set(value) = prefs.edit().putString(KEY_FACING, value.name).apply()
 
+    /** Last choice in the lobby. */
     var players: Int
-        get() = prefs.getInt(KEY_PLAYERS, defaultPlayers).coerceIn(1, MAX_PLAYERS)
+        get() = prefs.getInt(KEY_PLAYERS, 1).coerceIn(1, MAX_PLAYERS)
         set(value) = prefs.edit().putInt(KEY_PLAYERS, value.coerceIn(1, MAX_PLAYERS)).apply()
+
+    var level: MotionGame.Level
+        get() = runCatching { MotionGame.Level.valueOf(prefs.getString(KEY_LEVEL, null) ?: "") }.getOrDefault(MotionGame.Level.NORMAL)
+        set(value) = prefs.edit().putString(KEY_LEVEL, value.name).apply()
+
+    var beatOffsetMs: Int
+        get() = prefs.getInt(KEY_BEAT_OFFSET, 0).takeIf { it in BEAT_OFFSETS } ?: 0
+        set(value) = prefs.edit().putInt(KEY_BEAT_OFFSET, value).apply()
 
     var showCamera: Boolean
         get() = prefs.getBoolean(KEY_SHOW_CAMERA, true)
@@ -52,7 +60,11 @@ class Settings(context: Context) {
         const val DEFAULT_ROUND_SECONDS = 75
         private const val KEY_ROUND = "round_seconds"
         private const val KEY_SOUND = "sound"
-        const val MAX_PLAYERS = 4
+        const val MAX_PLAYERS = MoveNetTracker.MAX_PLAYERS
+        private const val KEY_LEVEL = "level"
+        private const val KEY_BEAT_OFFSET = "beat_offset_ms"
+        /** Compensates TVs that delay sound more than picture (positive) or the reverse. */
+        val BEAT_OFFSETS = (-100..200 step 20).toList()
         private const val KEY_FACING = "facing"
         private const val KEY_PLAYERS = "players"
         private const val KEY_SHOW_CAMERA = "show_camera"

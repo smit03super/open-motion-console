@@ -205,3 +205,41 @@ Bitmap input and async hand-off cost too much on the S8's Snapdragon 835.
 - Audio output latency over HDMI is not compensated in Pulse Blades; if cuts feel early or late, add an offset.
 - Game difficulty and hit windows untuned.
 
+
+---
+
+## 2026-12-21: Two-player rework, latency, lobby, game fixes
+
+**Build 8**: CI passed. User report (no HUD numbers): games are good; still some latency; two players far
+too slow; a second player appears in one-player mode; goal and rhythm games too hard; wants a player
+selection screen and more polish.
+
+**Causes found**
+- Phantom player: `PlayerSmoother` opened slot 2 whenever the body center jumped > 25% of the screen.
+- Slow two-player mode: MultiPose was barred from the GPU and ran on the CPU only.
+- Every release so far was the debuggable variant, which Android runs with optimizations disabled.
+- The render loop drew unpaced, so finished frames could queue in front of the display.
+- Hand prediction used a heavily lagged velocity (1 Hz cutoff) and ready time instead of capture time.
+
+**Decisions**
+- Maximum players cut from 4 to 2; MultiPose model removed. Two cropped Lightning passes instead.
+- Release variant (no R8, to avoid breaking TFLite JNI without a device to test on) plus baseline profile.
+- GPU delegate: sustained-speed preference, compiled programs cached on disk. Preview 1080p -> 720p.
+- Difficulty Easy/Normal/Hard; Hard is close to the old tuning.
+
+**Changes**
+- Lobby with player count, named players (renamable), difficulty and live "camera sees you" status.
+- Rounds wait for all players, freeze when nobody is in view, resume with a countdown.
+- Keeper: landing circle turns green when covered, hold-to-save, slower, own goal per player.
+- Pulse Blades: closing-frame timing cue, wrong hand ignored, wrong direction still scores below Hard,
+  arrows introduced gradually, own lanes per player, smooth music clock, Beat sync setting.
+- Fixed: bombs overlapping blocks, music ignoring Sound off, music thread spinning while paused, free Pop
+  Pads points on resting hands, misses charged to the wrong player, Lantern combos never breaking, Shape
+  Shift judging on stale arms, ties showing two winners, zero scores on the scoreboard.
+
+**Build**: 31 unit tests pass and the release APK builds locally (29.6 MB, was 40 MB). CI result in the next entry.
+
+**Open issues**
+- Not run on a device. Unverified: two-player frame rate on the S8, telling apart two real people
+  (especially when they cross), GPU program cache on Adreno, real camera timestamps.
+- Camera-to-pose may read higher than before: it now counts from the real capture time.

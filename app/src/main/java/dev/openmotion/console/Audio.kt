@@ -2,10 +2,13 @@ package dev.openmotion.console
 
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioTimestamp
 import android.media.AudioTrack
+import android.os.SystemClock
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.sin
 import kotlin.random.Random
@@ -101,18 +104,28 @@ class Music(val bpm: Int, seed: Int) {
     private var writer: Thread? = null
     @Volatile private var running = false
     @Volatile private var paused = false
-    private var fallbackStartNanos = 0L
-    private var fallbackPausedAt = 0L
-    private var fallbackPausedTotal = 0L
+    private val stamp = AudioTimestamp()
+    private var clock = 0.0
+    private var clockNanos = 0L
+    private var lastCheckNanos = 0L
+    private var resumedNanos = 0L
+    private var lastHead = -1.0
+    private var headMovedNanos = 0L
+    private var stalled = false
 
     val beatSeconds: Float get() = 60f / bpm
 
-    fun start() {
+    /** Plays from the top. [muted] keeps the beat clock running silently. */
+    fun start(muted: Boolean) {
         stop()
         running = true
         paused = false
-        fallbackStartNanos = System.nanoTime()
-        fallbackPausedTotal = 0L
+        clock = 0.0
+        clockNanos = SystemClock.elapsedRealtimeNanos()
+        resumedNanos = clockNanos
+        lastCheckNanos = 0L
+        lastHead = -1.0
+        stalled = false
         val t = runCatching {
             val min = AudioTrack.getMinBufferSize(Audio.RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
             AudioTrack.Builder()
@@ -123,6 +136,7 @@ class Music(val bpm: Int, seed: Int) {
                 .build()
         }.onFailure { AppLog.w("Music output unavailable; using a silent clock", it) }.getOrNull()
         track = t ?: return
+        if (muted) t.setVolume(0f)
         t.play()
         writer = Thread({
             var pos = 0
@@ -131,6 +145,8 @@ class Music(val bpm: Int, seed: Int) {
                 val n = minOf(chunk, loop.size - pos)
                 val written = runCatching { t.write(loop, pos, n) }.getOrDefault(-1)
                 if (written < 0) break
+                // A paused track accepts nothing: wait instead of spinning.
+                if (written == 0) Thread.sleep(10)
                 pos += written
                 if (pos >= loop.size) pos = 0
             }
@@ -140,25 +156,58 @@ class Music(val bpm: Int, seed: Int) {
         }
     }
 
-    /** Seconds since [start], excluding pauses. */
+    /**
+     * Seconds of music heard since [start], excluding pauses. Runs on the system clock and is nudged
+     * toward what the audio device reports: raw playback positions move in coarse steps, which would
+     * make blocks stutter. Never goes backward. Call from one thread.
+     */
     fun position(): Float {
+        val now = SystemClock.elapsedRealtimeNanos()
+        if (paused) return clock.toFloat()
+        val advanced = clock + (now - clockNanos) / 1e9
+        clockNanos = now
         val t = track
-        if (t != null) return (t.playbackHeadPosition.toLong() and 0xffffffffL) / Audio.RATE.toFloat()
-        val now = if (paused) fallbackPausedAt else System.nanoTime()
-        return (now - fallbackStartNanos - fallbackPausedTotal) / 1e9f
+        if (t == null) {
+            clock = advanced
+            return clock.toFloat()
+        }
+        val head = (t.playbackHeadPosition.toLong() and 0xffffffffL) / Audio.RATE.toDouble()
+        if (head != lastHead) {
+            lastHead = head
+            headMovedNanos = now
+        } else if (!stalled && now - maxOf(headMovedNanos, resumedNanos) > STALL_NANOS) {
+            // Output never started or died: play on without it rather than freeze the game.
+            AppLog.w("Music output stalled; keeping the beat on the system clock")
+            stalled = true
+        }
+        if (stalled) {
+            clock = advanced
+            return clock.toFloat()
+        }
+        // Output still warming up.
+        if (head <= 0.0) return clock.toFloat()
+        var next = advanced
+        if (now - lastCheckNanos > CHECK_NANOS) {
+            lastCheckNanos = now
+            // Timestamps include the output device's own delay, but ones from before a resume are stale.
+            // They use System.nanoTime(), which is not the clock used here, so only their age is comparable.
+            val stamped = t.getTimestamp(stamp) && stamp.framePosition > 0
+            val age = System.nanoTime() - stamp.nanoTime
+            val heard = if (stamped && age in 0 until now - resumedNanos) stamp.framePosition / Audio.RATE.toDouble() + age / 1e9 else head
+            val error = heard - advanced
+            next = if (abs(error) > SNAP_S) heard else advanced + error * NUDGE
+        }
+        clock = maxOf(clock, next)
+        return clock.toFloat()
     }
 
     fun setPaused(value: Boolean) {
         if (value == paused) return
+        if (value) position()
         paused = value
-        val t = track
-        if (t != null) {
-            runCatching { if (value) t.pause() else t.play() }
-        } else if (value) {
-            fallbackPausedAt = System.nanoTime()
-        } else {
-            fallbackPausedTotal += System.nanoTime() - fallbackPausedAt
-        }
+        clockNanos = SystemClock.elapsedRealtimeNanos()
+        resumedNanos = clockNanos
+        track?.let { t -> runCatching { if (value) t.pause() else t.play() } }
     }
 
     fun stop() {
@@ -171,6 +220,13 @@ class Music(val bpm: Int, seed: Int) {
             runCatching { t.release() }
         }
         writer = null
+    }
+
+    private companion object {
+        const val CHECK_NANOS = 200_000_000L
+        const val STALL_NANOS = 1_000_000_000L
+        const val SNAP_S = 0.15
+        const val NUDGE = 0.25
     }
 }
 

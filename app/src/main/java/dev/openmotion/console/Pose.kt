@@ -6,21 +6,21 @@ package dev.openmotion.console
  */
 data class Joint(val x: Float, val y: Float, val visibility: Float, val vx: Float = 0f, val vy: Float = 0f)
 
-/** [slot] is a stable player index (0..3) kept across frames by [PlayerSmoother]. */
+/** [slot] is a stable player index (0 or 1) assigned by [MoveNetTracker]. */
 class PlayerPose(val slot: Int, val joints: List<Joint>)
 
 class PoseFrame(
     val players: List<PlayerPose>,
     val imageWidth: Int,
     val imageHeight: Int,
-    /** Time from submitting the frame to receiving landmarks. */
+    /** Time spent cropping and running the model, for all players together. */
     val inferenceMs: Long,
     /** Time from the camera frame arriving to landmarks being ready. */
     val latencyMs: Long,
-    /** SystemClock.elapsedRealtimeNanos() when the landmarks became ready. */
+    /** SystemClock.elapsedRealtimeNanos() when the landmarks became ready; hands are predicted to this moment. */
     val timestampNanos: Long,
-    /** Time spent cropping and resizing the camera frame for the model. */
-    val prepMs: Long = 0,
+    /** SystemClock.elapsedRealtimeNanos() when the camera took the picture. */
+    val captureNanos: Long = timestampNanos,
 )
 
 /** MediaPipe Pose Landmarker 33-point topology. */

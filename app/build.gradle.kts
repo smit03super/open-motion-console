@@ -35,12 +35,13 @@ android {
         }
     }
 
+    // Same key for both, so a release build installs over an earlier debug one.
+    val signing = signingConfigs.getByName(if (sharedKeystore.exists()) "shared" else "debug")
     buildTypes {
-        getByName("debug") {
-            if (sharedKeystore.exists()) {
-                signingConfig = signingConfigs.getByName("shared")
-            }
-        }
+        getByName("debug") { signingConfig = signing }
+        // What users install. Not debuggable: Android runs debuggable apps without most of its
+        // compiler optimizations, which costs tracking and drawing time on every frame.
+        getByName("release") { signingConfig = signing }
     }
 
     compileOptions {
@@ -50,6 +51,10 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
     }
 
     androidResources {
@@ -72,5 +77,11 @@ dependencies {
     implementation("org.tensorflow:tensorflow-lite-gpu:$tflite")
     implementation("org.tensorflow:tensorflow-lite-gpu-api:$tflite")
 
+    // Lets Android compile the hot paths listed in baseline-prof.txt ahead of time.
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
+
     testImplementation("junit:junit:4.13.2")
+    // Real Skia drawing on the build machine, for tests that render every screen.
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.test:core:1.6.1")
 }
