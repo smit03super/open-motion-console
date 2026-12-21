@@ -731,10 +731,10 @@ class Shell(
         val shoulderY = (ls.y + rs.y) / 2f
         val hipY = if (lh.visibility >= MIN_SEEN && rh.visibility >= MIN_SEEN) (lh.y + rh.y) / 2f else shoulderY + 0.25f
         for (side in 0..1) {
-            val wrist = j[if (side == 0) PoseTopology.LEFT_WRIST else PoseTopology.RIGHT_WRIST]
-            if (wrist.visibility < MIN_SEEN || wrist.y > (shoulderY + hipY) / 2f || cursorCount == cursorX.size) continue
-            cursorX[cursorCount] = map.x(wrist.x) * h
-            cursorY[cursorCount] = map.y(wrist.y) * h
+            val hand = j[if (side == 0) PoseTopology.LEFT_HAND else PoseTopology.RIGHT_HAND]
+            if (hand.visibility < MIN_SEEN || hand.y > (shoulderY + hipY) / 2f || cursorCount == cursorX.size) continue
+            cursorX[cursorCount] = map.x(hand.x) * h
+            cursorY[cursorCount] = map.y(hand.y) * h
             cursorSlot[cursorCount++] = p.slot
         }
     }

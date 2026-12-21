@@ -15,14 +15,17 @@ device test results the user reported, decisions made, and open issues. Read it 
 ## Current state (milestones 1-3 done)
 - Kotlin single-module app `dev.openmotion.console`, minSdk 26, compile/target 35,
   AGP 8.7.3, Kotlin 2.0.21, CameraX 1.4.1, TensorFlow Lite 2.16.1 (MoveNet).
-- Camera: CameraX Preview (up to 1080p, 16:9) shown by PreviewView (GPU composited, no CPU copy;
+- Camera: CameraX Preview (720p, 16:9) shown by PreviewView (GPU composited, no CPU copy;
   back camera mirrored with scaleX) + ImageAnalysis RGBA 640x360 16:9 for tracking.
 - Analysis -> `MoveNetTracker`, run synchronously on the camera thread. Single-pose Lightning/Thunder
   only, max 2 players. Each player is a `Subject` with a fixed slot and own body crop (P1 searches
   screen left, P2 right; `SubjectTracking` drops duplicates). Two players = two Lightning passes per
-  frame; a second CPU engine runs one in parallel if a one-time on-device benchmark says it is faster.
+  frame; a second CPU engine runs one in parallel unless a one-time benchmark says it is clearly slower
+  (it frees the GPU for drawing), and `Pace` makes players take turns when tracking is still too heavy.
   CPU threads vs GPU also chosen by benchmark. The number of players is set by the lobby
   (`Shell.Host.trackPlayers`), menus track one person. MoveNet's 17 keypoints map into 33 points.
+- Games aim with `LEFT_HAND`/`RIGHT_HAND` (estimated beyond the wrist from the forearm), not the wrist.
+  Timing is judged minus `inputLag` (camera and TV delay).
 - `PlayerSmoother`: One Euro per slot; hands predicted over the measured camera-to-pose latency and
   extrapolated per render frame. It never assigns slots.
 - `ConsoleView`: transparent SurfaceView overlay drawn once per vsync (Choreographer on its own thread).

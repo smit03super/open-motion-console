@@ -35,8 +35,9 @@ data class TrackerConfig(
  *
  * Each player has a [Subject] with its own body crop, re-centered every frame, and a fixed slot
  * (see [SubjectTracking] for how two people are kept apart). Two players cost two inferences of the
- * small model. A second engine on its own thread runs one of them at the same time when a benchmark
- * on this device shows that beats running both back to back.
+ * small model. A second engine on its own CPU threads runs one of them at the same time where the
+ * device can keep up, which also halves the load on the GPU that has to draw the screen. If two
+ * passes per frame are still too much, players take turns frame by frame instead (see [Pace]).
  *
  * The primary engine is built lazily on the first [process] call so a GPU delegate lives on the
  * thread that uses it. Not thread-safe, except for [players].
@@ -51,6 +52,11 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
         val bytes = context.assets.open(model.asset).use { it.readBytes() }
         ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder()).put(bytes)
     }
+    /** Whose keypoints this frame updated, and what to repeat for the other one. */
+    private val fresh = BooleanArray(MAX_PLAYERS)
+    private val lastPoses = arrayOfNulls<PlayerPose>(MAX_PLAYERS)
+    private val pace = Pace()
+    private var turn = 0
     private var primary: Engine? = null
     private var primaryLabel = "-"
     private var dual: DualEngine? = null
@@ -72,6 +78,7 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
 
         val started = SystemClock.elapsedRealtimeNanos()
         val count = players
+        fresh.fill(true)
         if (count == 1) trackOne(engine) else trackTwo(engine)
         for (i in count until MAX_PLAYERS) subjects[i].lose()
 
@@ -80,8 +87,15 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
         for (i in 0 until count) {
             val s = subjects[i]
             if (!s.found) continue
+            val old = lastPoses[i]
+            if (!fresh[i] && old != null) {
+                out.add(PlayerPose(i, old.joints, fresh = false))
+                continue
+            }
             val joints = MoveNetKeypoints.toJoints(s.kp, 0, mirror)
-            out.add(if (config.smoothing) smoother.update(i, joints, captureNanos, now) else PlayerPose(i, joints))
+            val p = if (config.smoothing) smoother.update(i, joints, captureNanos, now) else PlayerPose(i, joints)
+            lastPoses[i] = p
+            out.add(p)
         }
         return PoseFrame(
             players = out,
@@ -113,11 +127,26 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
         val regionA = a.crop ?: SubjectTracking.searchRegion(a, b, pixels.width, pixels.height)
         val regionB = b.crop ?: SubjectTracking.searchRegion(b, a, pixels.width, pixels.height)
         val pair = dual ?: DualEngine(engine).also { dual = it }
-        pair.run(regionA, a.kp, regionB, b.kp)
-        processorLabel = pair.label
-        a.accept(pixels.width, pixels.height)
-        b.accept(pixels.width, pixels.height)
+        if (pair.poll()) pace.reset()
+        val started = SystemClock.elapsedRealtimeNanos()
+        val sharing = pace.takeTurns
+        if (sharing) {
+            turn = 1 - turn
+            val s = subjects[turn]
+            engine.run(pixels, if (turn == 0) regionA else regionB, s.kp)
+            s.accept(pixels.width, pixels.height)
+            fresh[1 - turn] = false
+            processorLabel = "$primaryLabel, taking turns"
+        } else {
+            pair.run(regionA, a.kp, regionB, b.kp)
+            a.accept(pixels.width, pixels.height)
+            b.accept(pixels.width, pixels.height)
+            processorLabel = pair.label
+        }
+        pace.report((SystemClock.elapsedRealtimeNanos() - started) / 1e6, pair.parallel)
         SubjectTracking.resolveDuplicate(a, b)
+        // Traded places: both slots changed, whoever's turn it was.
+        if (SubjectTracking.seatNewcomer(a, b)) fresh.fill(true)
     }
 
     // ---- Two at once ----
@@ -132,9 +161,10 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
         }
         private var pending: Future<Engine>? = null
         private var second: Engine? = null
-        private val key = "${model.name}_dual_$primaryLabel"
+        private val key = "${model.name}_pair_$primaryLabel"
         var label = "$primaryLabel x2 in turn"
             private set
+        val parallel: Boolean get() = second != null
 
         init {
             // Until the second engine is ready, both players share the first one.
@@ -143,8 +173,14 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
             }
         }
 
+        /** Takes over the second engine once it has loaded; true on the frame that settles whether to use it. */
+        fun poll(): Boolean {
+            val ready = pending?.takeIf { it.isDone } ?: return false
+            adopt(ready)
+            return true
+        }
+
         fun run(regionA: CropRegion, kpA: FloatArray, regionB: CropRegion, kpB: FloatArray) {
-            pending?.takeIf { it.isDone }?.let { adopt(it) }
             val other = second
             if (other == null) {
                 first.run(pixels, regionA, kpA)
@@ -154,7 +190,7 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
             }
         }
 
-        /** Second engine finished loading: keep it only if running both at once is really faster here. */
+        /** Second engine finished loading: keep it unless it is clearly slower than sharing the first one. */
         private fun adopt(ready: Future<Engine>) {
             pending = null
             val engine = runCatching { ready.get() }
@@ -164,7 +200,7 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
                 val inTurn = median { first.invokeBlank(); first.invokeBlank() }
                 val together = median { parallel(engine, { first.invokeBlank() }, { engine.invokeBlank() }) }
                 AppLog.i("Two players: in turn %.1f ms, together %.1f ms".format(inTurn, together))
-                (together < inTurn).also { TrackerTuning.saveFlag(context, key, it) }
+                (together < inTurn * PARALLEL_ALLOWANCE).also { TrackerTuning.saveFlag(context, key, it) }
             }
             if (wins) {
                 second = engine
@@ -293,10 +329,64 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
         private val THREAD_CHOICES = intArrayOf(2, 3, 4)
         /** Leaves two of the fast cores for the first engine's driver, the camera and drawing. */
         private const val SECOND_THREADS = 2
+        /** Running side by side may take this much longer and still win: it frees the GPU for drawing. */
+        private const val PARALLEL_ALLOWANCE = 1.3
         /** GPU must beat the best CPU setting by 10% to be chosen (it also adds readback jitter). */
         private const val GPU_MARGIN = 0.9
         private const val BENCH_WARMUP = 3
         private const val BENCH_RUNS = 9
+    }
+}
+
+/**
+ * Decides whether two players both get a pass every frame or take turns. Passes back to back on one
+ * processor must leave room to draw; side by side they only need to keep roughly to the camera's rate.
+ * Re-judged continuously, since phones slow down as they heat up.
+ */
+class Pace {
+    var takeTurns = false
+        private set
+    private var average = 0.0
+    private var samples = 0
+    /** Frames to take turns before trying full rate again; doubles whenever full rate proves too much. */
+    private var patience = FIRST_PATIENCE
+
+    /** The processors in use changed: old timings say nothing about them. */
+    fun reset() {
+        takeTurns = false
+        samples = 0
+        patience = FIRST_PATIENCE
+    }
+
+    /** [ms] is what this frame's tracking took: one pass while taking turns, otherwise two. */
+    fun report(ms: Double, parallel: Boolean) {
+        average = if (samples == 0) ms else average + (ms - average) * SMOOTH
+        if (++samples < MIN_SAMPLES) return
+        if (!takeTurns && average > (if (parallel) PARALLEL_LIMIT_MS else SHARED_LIMIT_MS)) {
+            switch(true)
+            patience = minOf(patience * 2, MAX_PATIENCE)
+        } else if (takeTurns && samples >= patience &&
+            average * RETURN_MARGIN < (if (parallel) PARALLEL_LIMIT_MS else SHARED_LIMIT_MS / 2)
+        ) {
+            switch(false)
+        }
+    }
+
+    private fun switch(value: Boolean) {
+        AppLog.i("Two players: average %.1f ms, %s".format(average, if (value) "taking turns" else "both every frame"))
+        takeTurns = value
+        samples = 0
+    }
+
+    private companion object {
+        const val SHARED_LIMIT_MS = 24.0
+        const val PARALLEL_LIMIT_MS = 42.0
+        /** Must be clearly fast enough before going back, so it does not flip-flop. */
+        const val RETURN_MARGIN = 1.25
+        const val FIRST_PATIENCE = 150
+        const val MAX_PATIENCE = 3600
+        const val SMOOTH = 0.05
+        const val MIN_SAMPLES = 45
     }
 }
 

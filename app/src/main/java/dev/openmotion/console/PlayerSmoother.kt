@@ -41,7 +41,8 @@ class PlayerSmoother(slots: Int) {
         val out = ArrayList<Joint>(joints.size)
         for (i in joints.indices) {
             val j = joints[i]
-            if (j.visibility <= 0f) {
+            // A guess the model does not believe in would throw the filters off.
+            if (j.visibility < MIN_TRUST) {
                 out.add(j)
                 continue
             }
@@ -62,21 +63,22 @@ class PlayerSmoother(slots: Int) {
         (axis(j[PoseTopology.LEFT_SHOULDER]) + axis(j[PoseTopology.RIGHT_SHOULDER]) +
             axis(j[PoseTopology.LEFT_HIP]) + axis(j[PoseTopology.RIGHT_HIP])) / 4f
 
-    private companion object {
+    companion object {
         /** Longest latency prediction may cancel; beyond this, guessing hurts more than lag. */
         const val MAX_LEAD_S = 0.045f
         /** Never push a hand more than this (normalized units) from where it was seen. */
-        const val MAX_LEAD = 0.08f
-        const val GAP_NANOS = 400_000_000L
-        const val JUMP_DIST2 = 0.25f * 0.25f
+        private const val MAX_LEAD = 0.08f
+        private const val MIN_TRUST = 0.15f
+        private const val GAP_NANOS = 400_000_000L
+        private const val JUMP_DIST2 = 0.25f * 0.25f
 
-        fun isHand(joint: Int) = joint in 15..22
+        private fun isHand(joint: Int) = joint in 15..22
 
         /**
          * Hands drive the games: follow fast swings with almost no lag. Their velocity uses a high
          * cutoff so prediction reacts to starts and stops instead of overshooting them.
          */
-        fun newFilters() = Array(PoseTopology.COUNT) {
+        private fun newFilters() = Array(PoseTopology.COUNT) {
             if (isHand(it)) OneEuroFilter(minCutoff = 2.5, beta = 12.0, derivativeCutoff = 6.0)
             else OneEuroFilter(minCutoff = 1.2, beta = 3.0)
         }

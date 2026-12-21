@@ -15,6 +15,11 @@ class Subject(val slot: Int) {
     /** Consecutive frames this person has been tracked. */
     var age = 0
         private set
+    /** Frames since this person was last seen. */
+    private var absent = LONG_ABSENCE
+    /** Just found for the first time, or after being away for a while. */
+    var arrived = false
+        private set
     private var lastX = 0f
     private var lastY = 0f
     val centerX: Float get() = (kp[LS * 3 + 1] + kp[RS * 3 + 1]) / 2f
@@ -35,6 +40,8 @@ class Subject(val slot: Int) {
         lastX = centerX
         lastY = centerY
         age = if (found && dx * dx + dy * dy < TELEPORT2) age + 1 else 1
+        arrived = absent >= LONG_ABSENCE
+        absent = 0
         found = true
         crop = MoveNetCrop.next(kp, w, h).takeIf { it != MoveNetCrop.full(w, h) }
     }
@@ -43,6 +50,18 @@ class Subject(val slot: Int) {
         found = false
         crop = null
         age = 0
+        arrived = false
+        if (absent < LONG_ABSENCE) absent++
+    }
+
+    /** Trades people with [other]; the slots stay. */
+    fun swap(other: Subject) {
+        for (i in kp.indices) kp[i] = other.kp[i].also { other.kp[i] = kp[i] }
+        crop = other.crop.also { other.crop = crop }
+        found = other.found.also { other.found = found }
+        age = other.age.also { other.age = age }
+        lastX = other.lastX.also { other.lastX = lastX }
+        lastY = other.lastY.also { other.lastY = lastY }
     }
 
     private companion object {
@@ -50,6 +69,8 @@ class Subject(val slot: Int) {
         const val RS = MoveNetKeypoints.RIGHT_SHOULDER
         const val PRESENT_SCORE = 0.3f
         const val PRESENT_COUNT = 5
+        /** About a second of tracking. */
+        const val LONG_ABSENCE = 30
         const val TELEPORT2 = 0.12f * 0.12f
     }
 }
@@ -78,6 +99,16 @@ object SubjectTracking {
             else -> (a.centerX > 0.5f) == (a.slot == 0)
         }
         if (dropB) b.lose() else a.lose()
+    }
+
+    /**
+     * When someone joins, slots follow the lobby's promise: player 1 on the left of the screen. After
+     * that people may cross freely and keep their slots. True if they traded places.
+     */
+    fun seatNewcomer(a: Subject, b: Subject): Boolean {
+        if (!a.found || !b.found || !(a.arrived || b.arrived) || a.centerX >= b.centerX) return false
+        a.swap(b)
+        return true
     }
 
     private const val MIN_SIZE = 0.05f

@@ -18,6 +18,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import dev.openmotion.console.games.PulseBlades
 import java.io.File
 import java.time.Duration
 import org.robolectric.shadows.ShadowSystemClock
@@ -81,6 +82,7 @@ class ScreensTest {
             val x = cx + sign * (0.03 + r * Math.abs(Math.cos(t * 5 + side)))
             val y = 0.42 - 0.25 * Math.sin(t * 7 + side)
             set(15 + side, x.toFloat(), y.toFloat())
+            set(19 + side, x.toFloat(), y.toFloat())
         }
         return PlayerPose(slot, j)
     }
@@ -147,6 +149,68 @@ class ScreensTest {
     @Test fun popPadsDuo() = playThrough(3, 2)
     @Test fun shapeShiftSolo() = playThrough(4, 1)
     @Test fun shapeShiftDuo() = playThrough(4, 2)
+
+    /**
+     * A person, not a robot: swings late or early, misses the middle, is seen 80 ms late at 30 fps, and
+     * their hand blurs out of sight in a quarter of the frames.
+     */
+    private fun humanCutShare(level: MotionGame.Level): Float {
+        host.level = level
+        people = emptyList()
+        val g = shell.games[0] as PulseBlades
+        openGame(0)
+        press(Shell.Action.CONFIRM)
+        val rnd = java.util.Random(7)
+        class Swing(val at: Double, val x: Float, val y: Float, val up: Boolean)
+        val swings = arrayOfNulls<Swing>(2)
+        val seen = ArrayDeque<PoseFrame>()
+        val smoother = PlayerSmoother(1)
+        var tick = 0
+        while (g.phase != MotionGame.Phase.OVER) {
+            ShadowSystemClock.advanceBy(Duration.ofNanos(1_000_000_000L / FPS))
+            val now = SystemClock.elapsedRealtimeNanos()
+            val t = now / 1e9
+            if (tick++ % 2 == 0) {
+                val j = flail(0, 0.5f, 0.0).joints.toMutableList()
+                for (side in 0..1) {
+                    val old = swings[side]
+                    val next = g.nextBlock(0, side)
+                    if ((old == null || t > old.at + 0.2) && next != null && next.first in 0f..0.5f) {
+                        // Reacts to a picture the TV shows 50 ms late.
+                        swings[side] = Swing(
+                            t + next.first + 0.05 + rnd.nextGaussian() * 0.09,
+                            next.second + rnd.nextGaussian().toFloat() * 0.035f, next.third + rnd.nextGaussian().toFloat() * 0.035f, rnd.nextBoolean(),
+                        )
+                    }
+                    val s = swings[side]
+                    val k = if (s == null) 0.0 else ((t - s.at) / 0.09).coerceIn(-1.0, 1.0)
+                    val x = s?.x ?: (W.toFloat() / H * (0.45f + 0.1f * side))
+                    val y = (s?.y ?: 0.6f) + (if (s?.up == true) -0.17 else 0.17) * k
+                    val visible = Math.abs(k) == 1.0 || rnd.nextFloat() > 0.25f
+                    j[19 + side] = Joint(x / (W.toFloat() / H), y.toFloat(), if (visible) 0.8f else 0.05f)
+                }
+                val ready = now + 80_000_000L
+                seen.addLast(PoseFrame(listOf(smoother.update(0, j, now, ready)), 640, 360, 15, 80, ready, now))
+            }
+            while (seen.isNotEmpty() && seen.first().timestampNanos <= now) pose = seen.removeFirst()
+            canvas.save()
+            canvas.clipRect(0, 0, 1, 1)
+            shell.frame(canvas, art, W.toFloat(), H.toFloat(), now, pose, map)
+            canvas.restore()
+        }
+        val p = g.players[0]
+        println("human ${level.label}: ${p.hits} cuts, ${p.misses} misses")
+        return p.hits.toFloat() / (p.hits + p.misses)
+    }
+
+    @Test
+    fun anOrdinaryPersonCutsMostBlocks() {
+        assertTrue(humanCutShare(MotionGame.Level.EASY) > 0.9f)
+        shell.onAction(Shell.Action.BACK)
+        assertTrue(humanCutShare(MotionGame.Level.NORMAL) > 0.85f)
+        shell.onAction(Shell.Action.BACK)
+        humanCutShare(MotionGame.Level.HARD)
+    }
 
     @Test
     fun aStrangerInViewNeverJoinsAOnePlayerGame() {

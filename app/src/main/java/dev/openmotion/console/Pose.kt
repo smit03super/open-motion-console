@@ -6,8 +6,11 @@ package dev.openmotion.console
  */
 data class Joint(val x: Float, val y: Float, val visibility: Float, val vx: Float = 0f, val vy: Float = 0f)
 
-/** [slot] is a stable player index (0 or 1) assigned by [MoveNetTracker]. */
-class PlayerPose(val slot: Int, val joints: List<Joint>)
+/**
+ * [slot] is a stable player index (0 or 1) assigned by [MoveNetTracker]. [fresh] is false when this
+ * is the player's previous pose repeated because the frame was spent on the other player.
+ */
+class PlayerPose(val slot: Int, val joints: List<Joint>, val fresh: Boolean = true)
 
 class PoseFrame(
     val players: List<PlayerPose>,
@@ -30,6 +33,9 @@ object PoseTopology {
     const val RIGHT_SHOULDER = 12
     const val LEFT_WRIST = 15
     const val RIGHT_WRIST = 16
+    /** Middle of the hand, estimated from elbow and wrist: what a player aims with, not the wrist. */
+    const val LEFT_HAND = 19
+    const val RIGHT_HAND = 20
     const val LEFT_HIP = 23
     const val RIGHT_HIP = 24
 

@@ -116,6 +116,13 @@ abstract class MotionGame(
     /** Someone the round needs is out of view. */
     private var waiting = false
 
+    /**
+     * How long ago, roughly, the player saw the picture their current hand position reacts to: the
+     * camera delay that prediction does not cover, plus the TV's. For judging timing fairly.
+     */
+    protected var inputLag = SCREEN_LAG_S
+        private set
+
     // Screen transform for the current draw call.
     protected var ox = 0f
     protected var oy = 0f
@@ -367,18 +374,18 @@ abstract class MotionGame(
     private fun ingest(frame: PoseFrame) {
         val stamp = frame.timestampNanos
         val playing = phase == Phase.PLAYING && !frozen
+        val latency = (stamp - frame.captureNanos) / 1e9f
+        inputLag = ((nowNanos - stamp) / 1e9f + max(0f, latency - PlayerSmoother.MAX_LEAD_S) + SCREEN_LAG_S).coerceIn(0f, MAX_INPUT_LAG_S)
         for (p in frame.players) {
             val slot = p.slot
-            if (slot !in 0 until playerCount) continue
+            if (slot !in 0 until playerCount || !p.fresh) continue
             updateBody(bodies[slot], p.joints, stamp)
             onPose(slot, p.joints)
             for (side in 0..1) {
-                val j = p.joints[if (side == 0) PoseTopology.LEFT_WRIST else PoseTopology.RIGHT_WRIST]
+                val j = p.joints[if (side == 0) PoseTopology.LEFT_HAND else PoseTopology.RIGHT_HAND]
                 val hand = hands[slot * 2 + side]
-                if (j.visibility < MIN_VISIBILITY) {
-                    hand.valid = false
-                    continue
-                }
+                // Fast swings blur the hand for a frame or two; the next sighting continues the same swipe.
+                if (j.visibility < MIN_HAND_VISIBILITY) continue
                 val x = map.x(j.x)
                 val y = map.y(j.y)
                 if (hand.valid) {
@@ -565,12 +572,15 @@ abstract class MotionGame(
         private fun ceilInt(v: Float) = kotlin.math.ceil(v.toDouble()).toInt()
 
         private const val MAX_DT = 0.05f
-        private const val MAX_SEG_DT = 0.2f
+        private const val MAX_SEG_DT = 0.25f
+        private const val MIN_HAND_VISIBILITY = 0.2f
+        private const val SCREEN_LAG_S = 0.05f
+        private const val MAX_INPUT_LAG_S = 0.16f
         private const val MIN_VISIBILITY = 0.3f
         private const val BODY_SMOOTH = 0.2f
         private const val BODY_STALE_NANOS = 1_500_000_000L
         private const val HAND_STALE_NANOS = 300_000_000L
-        private const val MAX_EXTRAPOLATE_S = 0.045f
+        private const val MAX_EXTRAPOLATE_S = 0.06f
 
         /** x1 for combos 1-7, then +1 every 8 hits, up to x4. */
         fun multiplier(combo: Int): Int = 1 + min(max(combo - 1, 0) / 8, 3)

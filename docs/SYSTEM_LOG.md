@@ -243,3 +243,31 @@ selection screen and more polish.
 - Not run on a device. Unverified: two-player frame rate on the S8, telling apart two real people
   (especially when they cross), GPU program cache on Adreno, real camera timestamps.
 - Camera-to-pose may read higher than before: it now counts from the real capture time.
+
+---
+
+## 2026-12-21: Code review of the two-player rework, easier Pulse Blades, two-player load
+
+**Build 9**: CI passed (started by hand on the working branch, not merged to main). User report: Pulse Blades
+blocks extremely difficult to hit; two-player believed very laggy and still needs testing. No HUD numbers.
+
+**Review findings, fixed**
+- One blurred frame during a fast swing threw the whole swing away. Swings now bridge up to 0.25 s.
+- Hits were measured at the wrist (MoveNet's last keypoint). Now at the hand, extended from the forearm.
+- Low-confidence keypoints fed the smoothing filters and corrupted hand velocity.
+- Beat timing ignored camera and TV delay, so natural cuts counted as late.
+- Two back-to-back GPU passes (~30 of every 33 ms on the S8, from build 7's 15 ms) starved drawing. The
+  parallel CPU engine is now preferred even if up to 30% slower, and `Pace` alternates players if overloaded.
+- Someone already in view could end up as player 1 on the right side. Newcomers are now seated by side.
+
+**Pulse Blades**: Easy and Normal use one big lane per hand, any movement through a block cuts it, late cuts
+get more time than early ones, hands mostly alternate, bombs are Hard only.
+
+**Checks**: a simulated imperfect player (random timing and aim error, 80 ms late, 25% of swing frames lost)
+cuts all blocks on Easy and Normal. The real MoveNet model with this tracking logic (Python port, photos of two
+people moved around a 640x360 frame) kept both apart side by side, swaying, leaving and returning, and gave
+each their own slot back after crossing. Overlapping people drop to one player for about 10 frames.
+
+**Open issues**
+- Two-player frame rate on the S8 is still unmeasured. Needed: the stats lines during a two-player round,
+  which name the mode ("GPU + CPU x2", "x2 in turn" or "taking turns").
