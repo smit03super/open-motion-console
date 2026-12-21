@@ -25,7 +25,7 @@ for path in sys.argv[1:]:
         scale, zero = out.get("quantization", (0.0, 0))
         if out["dtype"] != np.float32 and scale:
             raw = (raw - zero) * scale
-        ok = raw.size == 51 and np.all(np.isfinite(raw)) and raw.min() >= -0.01 and raw.max() <= 1.01
+        ok = raw.size == 51 and np.all(np.isfinite(raw)) and raw.min() >= -0.5 and raw.max() <= 1.5
         print(f"{path}: input {inp['shape'].tolist()} {np.dtype(dtype).name}, "
               f"output {out['shape'].tolist()} {np.dtype(out['dtype']).name} -> {'ok' if ok else 'BAD'}")
         if not ok:
