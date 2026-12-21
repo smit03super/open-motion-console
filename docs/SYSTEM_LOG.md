@@ -127,3 +127,22 @@ Bitmap input and async hand-off cost too much on the S8's Snapdragon 835.
 - Accuracy of wrist keypoints (MoveNet scores) vs thresholds (0.3) untested; tune after device report.
 - Multiple players are not tested at all.
 
+---
+
+## 2026-12-21: Review pass and camera mirroring
+
+**Changes**
+- Mirroring: the back camera was shown unmirrored while the front was mirrored, so one setup looked
+  inverted. Both cameras are now mirrored (landmark x flipped and the image drawn flipped), so either
+  one behaves like a mirror. Unit test covers the landmark flip.
+- Review fixes in `MoveNetTracker`: the second "refine" pass now runs only right after a body is found
+  (previously every frame with nobody in view cost two inferences); Auto processor builds only the
+  chosen interpreter once its benchmark result is cached (previously built both on every rebuild).
+- `toJoints` moved to `MoveNetKeypoints` so it is testable.
+
+**Build**: build 5 (MoveNet rewrite) CI passed. This change is in the next build; result below once pushed.
+
+**Open issues**
+- Still no device HUD numbers for builds 4 or 5. Camera-to-pose latency falls back to frame-arrival time
+  (excludes camera pipeline) if the sensor clock is not realtime.
+
