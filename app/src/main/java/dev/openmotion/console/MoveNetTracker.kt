@@ -70,8 +70,8 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
             readMulti(raw, mirror)
         } else {
             // First sighting runs twice: once to find the body, once on a tight crop around it.
-            val passes = if (crop == null) 2 else 1
-            for (pass in 0 until passes) {
+            var pass = 0
+            while (pass < 2) {
                 val region = crop ?: MoveNetCrop.full(frame.width, frame.height)
                 val t0 = SystemClock.elapsedRealtimeNanos()
                 FrameSampler.sample(scratch, frame.rowStride, frame.width, frame.height, region, model.inW, model.inH, rgb)
@@ -85,9 +85,13 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
                     kp[i * 3 + 1] = region.xMin + region.width * outFloats[i * 3 + 1]
                     kp[i * 3 + 2] = outFloats[i * 3 + 2]
                 }
-                crop = MoveNetCrop.next(kp, frame.width, frame.height)
+                val searching = crop == null
+                crop = MoveNetCrop.next(kp, frame.width, frame.height).takeIf { it != MoveNetCrop.full(frame.width, frame.height) }
+                // Refine only when a body was just found; with nobody in view this stays one pass.
+                if (!(searching && crop != null)) break
+                pass++
             }
-            if (present(kp, 0)) raw.add(toJoints(kp, 0, mirror)) else crop = null
+            if (present(kp, 0)) raw.add(MoveNetKeypoints.toJoints(kp, 0, mirror)) else crop = null
         }
 
         val now = SystemClock.elapsedRealtimeNanos()
@@ -120,7 +124,7 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
             .take(config.maxPlayers)
         for (p in people) {
             System.arraycopy(outFloats, p * MULTI_STRIDE, kp, 0, MoveNetKeypoints.COUNT * 3)
-            if (present(kp, 0)) out.add(toJoints(kp, 0, mirror))
+            if (present(kp, 0)) out.add(MoveNetKeypoints.toJoints(kp, 0, mirror))
         }
     }
 
@@ -131,18 +135,6 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
         return n >= PRESENT_COUNT
     }
 
-    /** MoveNet 17 points (y, x, score; image-normalized) -> 33-point layout; x flipped for mirrored cameras. */
-    private fun toJoints(k: FloatArray, base: Int, mirror: Boolean): List<Joint> {
-        val joints = ArrayList<Joint>(PoseTopology.COUNT)
-        repeat(PoseTopology.COUNT) { joints.add(HIDDEN) }
-        for (i in 0 until MoveNetKeypoints.COUNT) {
-            val y = k[base + i * 3]
-            val x = k[base + i * 3 + 1]
-            joints[MoveNetKeypoints.TO_POSE33[i]] = Joint(if (mirror) 1f - x else x, y, k[base + i * 3 + 2])
-        }
-        return joints
-    }
-
     // ---- Interpreter setup ----
 
     private fun createInterpreter(): Interpreter {
@@ -151,29 +143,38 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
         buffer.rewind()
 
         val wantGpu = !model.multi && config.processor != Processor.CPU
-        val cpu = build(buffer, gpu = false)
-        if (!wantGpu) {
-            processorLabel = "CPU x$THREADS"
-            return cpu
+        val cached = autoChoice[model]
+        if (!wantGpu || (config.processor == Processor.AUTO && cached == false)) {
+            processorLabel = "CPU x$THREADS" + if (wantGpu) " (auto)" else ""
+            return build(buffer, gpu = false)
         }
+        if (config.processor == Processor.GPU || cached == true) {
+            val gpu = runCatching { build(buffer, gpu = true) }
+                .onFailure { AppLog.w("GPU delegate unavailable, using CPU", it) }
+                .getOrNull()
+            if (gpu != null) {
+                processorLabel = if (config.processor == Processor.GPU) "GPU" else "GPU (auto)"
+                return gpu
+            }
+            processorLabel = "CPU x$THREADS"
+            return build(buffer, gpu = false)
+        }
+
+        // Auto, first time for this model: time both and keep the faster.
+        val cpu = build(buffer, gpu = false)
         val gpu = runCatching { build(buffer, gpu = true) }
             .onFailure { AppLog.w("GPU delegate unavailable, using CPU", it) }
             .getOrNull()
         if (gpu == null) {
-            processorLabel = "CPU x$THREADS"
+            autoChoice[model] = false
+            processorLabel = "CPU x$THREADS (auto)"
             return cpu
         }
-        if (config.processor == Processor.GPU) {
-            cpu.close()
-            processorLabel = "GPU"
-            return gpu
-        }
-        val useGpu = autoChoice.getOrPut(model) {
-            val cpuMs = benchmark(cpu)
-            val gpuMs = runCatching { benchmark(gpu) }.getOrDefault(Double.MAX_VALUE)
-            AppLog.i("Auto processor for ${model.label}: CPU %.1f ms, GPU %.1f ms".format(cpuMs, gpuMs))
-            gpuMs < cpuMs * 0.9
-        }
+        val cpuMs = benchmark(cpu)
+        val gpuMs = runCatching { benchmark(gpu) }.getOrDefault(Double.MAX_VALUE)
+        AppLog.i("Auto processor for ${model.label}: CPU %.1f ms, GPU %.1f ms".format(cpuMs, gpuMs))
+        val useGpu = gpuMs < cpuMs * 0.9
+        autoChoice[model] = useGpu
         return if (useGpu) {
             cpu.close()
             processorLabel = "GPU (auto)"
@@ -253,7 +254,6 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
         private const val BENCH_WARMUP = 3
         private const val BENCH_RUNS = 9
         private val FULL = CropRegion(0f, 0f, 1f, 1f)
-        private val HIDDEN = Joint(0f, 0f, 0f)
 
         /** Auto-selection result per model for the life of the process. */
         private val autoChoice = HashMap<PoseModel, Boolean>()

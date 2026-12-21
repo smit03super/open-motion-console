@@ -30,7 +30,7 @@ import kotlin.math.atan
 
 /**
  * Picks the widest-angle camera for the requested side (ultrawide when the OS exposes it),
- * and delivers upright, mirrored-for-front RGBA bitmaps at ~640x480.
+ * and delivers upright RGBA frames at ~640x480. Every frame is flagged [CameraFrame.mirror].
  */
 class CameraController(
     private val activity: ComponentActivity,
@@ -38,7 +38,8 @@ class CameraController(
     private val onFrame: (CameraFrame) -> Unit,
 ) {
     /**
-     * One camera frame. [mirror] is true for the front camera: pixels are NOT flipped, so landmark x
+     * One camera frame. [mirror] is always true: the player faces the screen like a mirror, for the
+     * front AND the back camera. Pixels are NOT flipped here, so landmark x
      * and the displayed image must be. [bitmap] copies the pixels for display (call only if needed).
      */
     class CameraFrame(
@@ -117,7 +118,9 @@ class CameraController(
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
             .build()
 
-        mirror = chosen.facing == CameraFacing.FRONT
+        // Raw front and back frames both show the player as a camera sees them (their right hand on
+        // the image's left). Mirroring both makes either camera behave like a mirror.
+        mirror = true
         sensorClockIsRealtime = provider.availableCameraInfos
             .firstOrNull { Camera2CameraInfo.from(it).cameraId == chosen.id }
             ?.let { Camera2CameraInfo.from(it).getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) }

@@ -18,6 +18,23 @@ object MoveNetKeypoints {
 
     /** MoveNet keypoint index -> index in the 33-point [PoseTopology] layout the game and renderer use. */
     val TO_POSE33 = intArrayOf(0, 2, 5, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28)
+
+    private val HIDDEN = Joint(0f, 0f, 0f)
+
+    /**
+     * 17 points ([k] holds y, x, score from [base]; image-normalized) -> the 33-point layout.
+     * Unmapped joints are hidden (visibility 0). With [mirror], x becomes 1 - x.
+     */
+    fun toJoints(k: FloatArray, base: Int, mirror: Boolean): List<Joint> {
+        val joints = ArrayList<Joint>(PoseTopology.COUNT)
+        repeat(PoseTopology.COUNT) { joints.add(HIDDEN) }
+        for (i in 0 until COUNT) {
+            val y = k[base + i * 3]
+            val x = k[base + i * 3 + 1]
+            joints[TO_POSE33[i]] = Joint(if (mirror) 1f - x else x, y, k[base + i * 3 + 2])
+        }
+        return joints
+    }
 }
 
 /** The crop-tracking scheme from the MoveNet reference: re-center on the body each frame. */

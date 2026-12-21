@@ -65,4 +65,17 @@ class MoveNetCropTest {
         assertEquals(127.5, (out[center + 1].toInt() and 255).toDouble(), 3.0)
         assertEquals(7, out[center + 2].toInt())
     }
+
+    @Test
+    fun mirrorFlipsXAndLeavesYAndScore() {
+        val kp = FloatArray(51)
+        kp[9 * 3] = 0.4f; kp[9 * 3 + 1] = 0.2f; kp[9 * 3 + 2] = 0.8f // left wrist, left of image
+        val raw = MoveNetKeypoints.toJoints(kp, 0, mirror = false)[PoseTopology.LEFT_WRIST]
+        val mirrored = MoveNetKeypoints.toJoints(kp, 0, mirror = true)[PoseTopology.LEFT_WRIST]
+        assertEquals(0.2f, raw.x, 1e-6f)
+        assertEquals(0.8f, mirrored.x, 1e-6f)
+        assertEquals(raw.y, mirrored.y, 0f)
+        assertEquals(0.8f, mirrored.visibility, 1e-6f)
+        assertEquals(0f, MoveNetKeypoints.toJoints(kp, 0, true)[PoseTopology.COUNT - 1].visibility, 0f)
+    }
 }
