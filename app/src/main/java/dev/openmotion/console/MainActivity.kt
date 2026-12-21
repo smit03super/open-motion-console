@@ -13,29 +13,33 @@ import android.os.Looper
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
+import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import java.util.Locale
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 
 /**
- * Camera -> pose tracking -> skeleton overlay and the Lantern Slash game, with a performance HUD
- * and a settings menu driven by touch, mouse or a gamepad (PS controller: Options opens the menu,
- * Cross starts the game or selects).
+ * Console host: camera preview (GPU-composited) under a transparent overlay that draws the UI shell
+ * and games. Pose tracking runs on the camera analysis thread. Input: PS/Xbox controller, mouse,
+ * keyboard, touch, or a raised hand (dwell on a button).
  */
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), Shell.Host {
 
     private lateinit var settings: Settings
+    private lateinit var preview: PreviewView
     private lateinit var view: ConsoleView
     private lateinit var camera: CameraController
+    private lateinit var audio: Audio
+    private lateinit var shell: Shell
+    private lateinit var scoreboard: Scoreboard
 
-    private val worker: ExecutorService = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())
     /** Created, used and closed only on the camera analysis thread (GPU delegates need that). */
     private var tracker: MoveNetTracker? = null
@@ -47,10 +51,9 @@ class MainActivity : ComponentActivity() {
     private val cameraFps = RateCounter()
     private val trackingFps = RateCounter()
 
-    private var menuOpen = false
-    private var menuIndex = 0
-    private var lastHatX = 0f
-    private var lastHatY = 0f
+    private var lastAxisX = 0f
+    private var lastAxisY = 0f
+    private var resetArmed = false
 
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -68,12 +71,25 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         settings = Settings(this)
+        audio = Audio().apply { enabled = settings.sound }
+        scoreboard = Scoreboard(this)
+        shell = Shell(scoreboard, audio, ui, this)
+
+        preview = PreviewView(this).apply {
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            visibility = if (settings.showCamera) View.VISIBLE else View.INVISIBLE
+        }
         view = ConsoleView(this).apply {
-            showCamera = settings.showCamera
             showHud = settings.showHud
             statusMessage = "Starting camera..."
+            shell = this@MainActivity.shell
         }
-        setContentView(view)
+        setContentView(FrameLayout(this).apply {
+            setBackgroundColor(android.graphics.Color.BLACK)
+            addView(preview, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+            addView(view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        })
         hideSystemBars()
 
         camera = CameraController(this) { frame -> onCameraFrame(frame) }
@@ -94,11 +110,16 @@ class MainActivity : ComponentActivity() {
         if (hasFocus) hideSystemBars()
     }
 
+    override fun onPause() {
+        shell.onBackgrounded()
+        super.onPause()
+    }
+
     override fun onDestroy() {
         ui.removeCallbacksAndMessages(null)
         camera.post { tracker?.close(); tracker = null }
         camera.release()
-        worker.shutdown()
+        audio.release()
         super.onDestroy()
     }
 
@@ -110,10 +131,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startCamera() {
-        camera.start(settings.facing) { t ->
-            view.statusMessage = "Camera failed to start"
-            showReport("Camera failed to start", CrashReporter.stackTrace(t))
-        }
+        val surface = if (settings.showCamera) preview.surfaceProvider else null
+        camera.start(
+            settings.facing,
+            surface,
+            onBound = { desc ->
+                // PreviewView already mirrors the front camera; mirror the back one too so both act like a mirror.
+                preview.scaleX = if (desc.facing == CameraFacing.BACK) -1f else 1f
+            },
+            onError = { t ->
+                view.statusMessage = "Camera failed to start"
+                showReport("Camera failed to start", CrashReporter.stackTrace(t))
+            },
+        )
     }
 
     /** Picks the model for the current settings; the camera thread swaps trackers on its next frame. */
@@ -131,7 +161,7 @@ class MainActivity : ComponentActivity() {
         trackerConfig = TrackerConfig(model, settings.processor, settings.smoothing, players, ++trackerGeneration)
     }
 
-    /** Analysis thread: track the frame, then publish the camera image and pose together. */
+    /** Analysis thread: track the frame and publish the pose. */
     private fun onCameraFrame(frame: CameraController.CameraFrame) {
         cameraFps.tick()
         val config = trackerConfig ?: return
@@ -148,12 +178,12 @@ class MainActivity : ComponentActivity() {
                 processorLabel = t.processorLabel
                 AppLog.i("Tracker ${config.model.label} on $processorLabel")
             }
-            if (view.showCamera) {
-                view.cameraMirrored = frame.mirror
-                view.cameraFrame = frame.bitmap()
-            }
             if (view.statusMessage == "Loading pose model...") view.statusMessage = null
-            onPose(pose)
+            view.imageWidth = frame.rgba.width
+            view.imageHeight = frame.rgba.height
+            trackingFps.tick()
+            lastPose = pose
+            view.pose = pose
         } catch (t: Throwable) {
             AppLog.e("Pose tracker failed", t)
             failedConfig = config
@@ -164,184 +194,125 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun onPose(frame: PoseFrame) {
-        trackingFps.tick()
-        lastPose = frame
-        view.pose = frame
-    }
-
     private fun updateHud() {
         val f = lastPose
-        val cam = camera.active
         val model = trackerConfig?.model?.label ?: "-"
+        val fps = camera.fpsRange?.let { " (asked ${it.lower}-${it.upper})" } ?: ""
         view.hudLines = listOf(
             String.format(
-                Locale.US, "Render %.0f fps | Camera %.0f fps | Tracking %.0f fps",
-                view.renderFps(), cameraFps.rate(), trackingFps.rate(),
+                Locale.US, "Render %.0f | Camera %.0f%s | Tracking %.0f fps",
+                view.renderFps(), cameraFps.rate(), fps, trackingFps.rate(),
             ),
             if (f != null) {
-                "Prep ${f.prepMs} ms | Inference ${f.inferenceMs} ms | Camera-to-pose ${f.latencyMs} ms | Pose-to-draw ${view.poseToDrawMs} ms"
+                "Prep ${f.prepMs} | Inference ${f.inferenceMs} | Camera-to-pose ${f.latencyMs} | Pose-to-draw ${view.poseToDrawMs} ms"
             } else {
                 "Inference -"
             },
-            "$model | $processorLabel | Players ${f?.players?.size ?: 0}/${settings.players} | Smoothing ${onOff(settings.smoothing)}",
-            cam?.toString() ?: "Camera -",
-            "Start: Cross / click | Menu: Options / Start button",
+            "$model | $processorLabel | Players ${f?.players?.size ?: 0}/${settings.players} | ${camera.active ?: "Camera -"}",
         )
     }
 
-    // ---- Menu ----
+    // ---- Settings (Shell.Host) ----
 
-    private class MenuEntry(val label: () -> String, val cycles: Boolean = false, val action: (direction: Int) -> Unit)
+    override fun roundSeconds(): Int = settings.roundSeconds
 
-    private val menuEntries: List<MenuEntry> = listOf(
-        MenuEntry({ "Camera: ${if (settings.facing == CameraFacing.FRONT) "Front" else "Back (widest)"}" }) {
+    override fun settingsRows(): List<Shell.SettingRow> = listOf(
+        Shell.SettingRow("Camera: ${if (settings.facing == CameraFacing.FRONT) "Front" else "Back"}", cycles = true) {
             settings.facing = if (settings.facing == CameraFacing.FRONT) CameraFacing.BACK else CameraFacing.FRONT
             startCamera()
         },
-        MenuEntry({ "Players: ${settings.players}" }, cycles = true) { d ->
+        Shell.SettingRow("Players: ${settings.players}", cycles = true) { d ->
             settings.players = (settings.players - 1 + d).mod(Settings.MAX_PLAYERS) + 1
             rebuildTracker()
         },
-        MenuEntry({ "Model: ${if (settings.accurateModel) "Accurate (Thunder)" else "Fast (Lightning)"}" }) {
+        Shell.SettingRow("Round length: ${settings.roundSeconds} s", cycles = true) { d ->
+            val choices = Settings.ROUND_CHOICES
+            settings.roundSeconds = choices[(choices.indexOf(settings.roundSeconds) + d).mod(choices.size)]
+        },
+        Shell.SettingRow("Sound: ${onOff(settings.sound)}", cycles = true) {
+            settings.sound = !settings.sound
+            audio.enabled = settings.sound
+        },
+        Shell.SettingRow("Tracking model: ${if (settings.accurateModel) "Accurate" else "Fast"}", cycles = true) {
             settings.accurateModel = !settings.accurateModel
             rebuildTracker()
         },
-        MenuEntry({ "Processor: ${settings.processor.name.lowercase().replaceFirstChar { it.uppercase() }}" }, cycles = true) { d ->
+        Shell.SettingRow("Processor: ${settings.processor.name.lowercase().replaceFirstChar { it.uppercase() }}", cycles = true) { d ->
             val all = Processor.values()
             settings.processor = all[(settings.processor.ordinal + d).mod(all.size)]
             rebuildTracker()
         },
-        MenuEntry({ "Smoothing: ${onOff(settings.smoothing)}" }) {
+        Shell.SettingRow("Smoothing: ${onOff(settings.smoothing)}", cycles = true) {
             settings.smoothing = !settings.smoothing
             rebuildTracker()
         },
-        MenuEntry({ "Camera feed: ${onOff(settings.showCamera)}" }) {
+        Shell.SettingRow("Camera image: ${onOff(settings.showCamera)}", cycles = true) {
             settings.showCamera = !settings.showCamera
-            view.showCamera = settings.showCamera
+            preview.visibility = if (settings.showCamera) View.VISIBLE else View.INVISIBLE
+            startCamera()
         },
-        MenuEntry({ "Stats overlay: ${onOff(settings.showHud)}" }) {
+        Shell.SettingRow("Stats overlay: ${onOff(settings.showHud)}", cycles = true) {
             settings.showHud = !settings.showHud
             view.showHud = settings.showHud
         },
-        MenuEntry({ "Round length: ${settings.roundSeconds} s" }, cycles = true) { d ->
-            val choices = Settings.ROUND_CHOICES
-            settings.roundSeconds = choices[(choices.indexOf(settings.roundSeconds) + d).mod(choices.size)]
-        },
-        MenuEntry({ "Start / restart game" }) {
-            closeMenu()
-            startGame()
-        },
-        MenuEntry({ "Re-measure tracker speed" }) {
+        Shell.SettingRow("Re-measure tracker speed", cycles = false) {
             TrackerTuning.clear(this)
             rebuildTracker()
         },
-        MenuEntry({ "Share logs" }) { shareText("Open Motion logs", DeviceInfo.summary(this) + "\n\n" + AppLog.dump()) },
-        MenuEntry({ "Close menu" }) { closeMenu() },
+        Shell.SettingRow(if (resetArmed) "Reset all scores: press again to confirm" else "Reset all scores", cycles = false) {
+            if (resetArmed) {
+                scoreboard.clear()
+                resetArmed = false
+            } else {
+                resetArmed = true
+                ui.postDelayed({ resetArmed = false }, 4000)
+            }
+        },
+        Shell.SettingRow("Share logs", cycles = false) {
+            shareText("Open Motion logs", DeviceInfo.summary(this) + "\n\n" + AppLog.dump())
+        },
     )
-
-    private fun menuItems(): List<String> = menuEntries.map { it.label() }
-
-    private fun openMenu() {
-        menuOpen = true
-        view.game.setPaused(true)
-        refreshMenu()
-    }
-
-    private fun closeMenu() {
-        menuOpen = false
-        view.menu = null
-        view.game.setPaused(false)
-    }
-
-    private fun startGame() = view.game.start(settings.roundSeconds)
-
-    /** Starts a round unless one is running. Returns false if a round is in progress. */
-    private fun startGameIfIdle(): Boolean {
-        if (view.game.phase == SliceGame.Phase.PLAYING) return false
-        startGame()
-        return true
-    }
-
-    private fun refreshMenu() {
-        if (menuOpen) view.menu = ConsoleView.MenuState("Open Motion settings", menuItems(), menuIndex)
-    }
-
-    private fun moveSelection(delta: Int) {
-        menuIndex = (menuIndex + delta).mod(menuItems().size)
-        refreshMenu()
-    }
-
-    /** [direction] lets left/right cycle values both ways. */
-    private fun activate(index: Int, direction: Int = 1) {
-        menuEntries[index].action(direction)
-        refreshMenu()
-    }
 
     // ---- Input ----
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        when (keyCode) {
-            KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_MENU,
-            KeyEvent.KEYCODE_BUTTON_MODE, KeyEvent.KEYCODE_BUTTON_SELECT -> {
-                if (menuOpen) closeMenu() else openMenu()
-                return true
-            }
-        }
-        if (!menuOpen) {
-            if (isConfirm(keyCode)) {
-                startGameIfIdle()
-                return true
-            }
-            return super.onKeyDown(keyCode, event)
-        }
-        when {
-            keyCode == KeyEvent.KEYCODE_DPAD_UP -> moveSelection(-1)
-            keyCode == KeyEvent.KEYCODE_DPAD_DOWN -> moveSelection(1)
-            keyCode == KeyEvent.KEYCODE_DPAD_LEFT && menuEntries[menuIndex].cycles -> activate(menuIndex, -1)
-            keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && menuEntries[menuIndex].cycles -> activate(menuIndex, 1)
-            isConfirm(keyCode) -> activate(menuIndex)
-            keyCode == KeyEvent.KEYCODE_BUTTON_B || keyCode == KeyEvent.KEYCODE_BACK -> closeMenu()
+        val action = when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_W -> Shell.Action.UP
+            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_S -> Shell.Action.DOWN
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_A -> Shell.Action.LEFT
+            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_D -> Shell.Action.RIGHT
+            KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+            KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_SPACE -> Shell.Action.CONFIRM
+            KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> Shell.Action.BACK
+            KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_BUTTON_MODE,
+            KeyEvent.KEYCODE_BUTTON_SELECT -> Shell.Action.MENU
+            KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_TAB -> Shell.Action.ALT
             else -> return super.onKeyDown(keyCode, event)
         }
+        shell.onAction(action)
         return true
     }
 
-    private fun isConfirm(keyCode: Int) =
-        keyCode == KeyEvent.KEYCODE_BUTTON_A || keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER
-
-    /** Some controllers report the d-pad as hat axes instead of key events. */
+    /** D-pad as hat axes, and the left stick, both act like d-pad presses. */
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         if (event.isFromSource(InputDevice.SOURCE_JOYSTICK) && event.action == MotionEvent.ACTION_MOVE) {
             val hx = event.getAxisValue(MotionEvent.AXIS_HAT_X)
             val hy = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
-            if (menuOpen) {
-                if (hy < -0.5f && lastHatY >= -0.5f) moveSelection(-1)
-                if (hy > 0.5f && lastHatY <= 0.5f) moveSelection(1)
-                if (menuEntries[menuIndex].cycles && hx < -0.5f && lastHatX >= -0.5f) activate(menuIndex, -1)
-                if (menuEntries[menuIndex].cycles && hx > 0.5f && lastHatX <= 0.5f) activate(menuIndex, 1)
-            }
-            lastHatX = hx
-            lastHatY = hy
+            val x = if (kotlin.math.abs(hx) > 0.5f) hx else event.getAxisValue(MotionEvent.AXIS_X)
+            val y = if (kotlin.math.abs(hy) > 0.5f) hy else event.getAxisValue(MotionEvent.AXIS_Y)
+            if (y < -AXIS_ON && lastAxisY >= -AXIS_ON) shell.onAction(Shell.Action.UP)
+            if (y > AXIS_ON && lastAxisY <= AXIS_ON) shell.onAction(Shell.Action.DOWN)
+            if (x < -AXIS_ON && lastAxisX >= -AXIS_ON) shell.onAction(Shell.Action.LEFT)
+            if (x > AXIS_ON && lastAxisX <= AXIS_ON) shell.onAction(Shell.Action.RIGHT)
+            lastAxisX = x
+            lastAxisY = y
             return true
         }
         return super.onGenericMotionEvent(event)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_UP) {
-            if (!menuOpen) {
-                if (!startGameIfIdle()) openMenu()
-            } else {
-                val hit = view.menuHit(event.x, event.y)
-                if (hit >= 0) {
-                    menuIndex = hit
-                    activate(hit)
-                } else {
-                    closeMenu()
-                }
-            }
-        }
+        if (event.actionMasked == MotionEvent.ACTION_UP) shell.onClick(event.x, event.y)
         return true
     }
 
@@ -383,4 +354,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun onOff(b: Boolean) = if (b) "On" else "Off"
+
+    private companion object {
+        const val AXIS_ON = 0.6f
+    }
 }

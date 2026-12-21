@@ -38,14 +38,20 @@ class Settings(context: Context) {
         get() = prefs.getBoolean(KEY_HUD, true)
         set(value) = prefs.edit().putBoolean(KEY_HUD, value).apply()
 
+    var sound: Boolean
+        get() = prefs.getBoolean(KEY_SOUND, true)
+        set(value) = prefs.edit().putBoolean(KEY_SOUND, value).apply()
+
     var roundSeconds: Int
-        get() = prefs.getInt(KEY_ROUND, SliceGame.DEFAULT_ROUND_SECONDS).takeIf { it in ROUND_CHOICES }
-            ?: SliceGame.DEFAULT_ROUND_SECONDS
+        get() = prefs.getInt(KEY_ROUND, DEFAULT_ROUND_SECONDS).takeIf { it in ROUND_CHOICES }
+            ?: DEFAULT_ROUND_SECONDS
         set(value) = prefs.edit().putInt(KEY_ROUND, value).apply()
 
     companion object {
         val ROUND_CHOICES = listOf(60, 75, 90)
+        const val DEFAULT_ROUND_SECONDS = 75
         private const val KEY_ROUND = "round_seconds"
+        private const val KEY_SOUND = "sound"
         const val MAX_PLAYERS = 4
         private const val KEY_FACING = "facing"
         private const val KEY_PLAYERS = "players"

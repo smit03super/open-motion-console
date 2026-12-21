@@ -65,6 +65,7 @@ dependencies {
     implementation("androidx.camera:camera-core:$camerax")
     implementation("androidx.camera:camera-camera2:$camerax")
     implementation("androidx.camera:camera-lifecycle:$camerax")
+    implementation("androidx.camera:camera-view:$camerax")
 
     val tflite = "2.16.1"
     implementation("org.tensorflow:tensorflow-lite:$tflite")

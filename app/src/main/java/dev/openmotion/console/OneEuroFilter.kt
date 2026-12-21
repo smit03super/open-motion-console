@@ -17,6 +17,9 @@ class OneEuroFilter(
     private var dxPrev = 0.0
     private var tPrevNanos = 0L
 
+    /** Smoothed derivative from the last [filter] call, in units per second. */
+    val velocity: Double get() = dxPrev
+
     fun filter(x: Double, tNanos: Long): Double {
         if (!initialized) {
             initialized = true
