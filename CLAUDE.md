@@ -14,17 +14,18 @@ device test results the user reported, decisions made, and open issues. Read it 
 
 ## Current state (milestone 1, done)
 - Kotlin single-module app `dev.openmotion.console`, minSdk 26, compile/target 35,
-  AGP 8.7.3, Kotlin 2.0.21, CameraX 1.4.1, mediapipe tasks-vision 0.10.14.
-- Camera -> PoseLandmarker (LIVE_STREAM, 1-4 poses, GPU with CPU fallback, one frame in flight,
-  extra frames dropped) -> One Euro smoothing + stable player slots -> SurfaceView renderer
-  (skeleton overlay + stats HUD: fps, inference ms, camera-to-pose ms).
+  AGP 8.7.3, Kotlin 2.0.21, CameraX 1.4.1, TensorFlow Lite 2.16.1 (MoveNet).
+- Camera (CameraX RGBA 640x480) -> MoveNetTracker, run synchronously on the camera thread
+  (single-pose Lightning/Thunder with per-frame body re-crop; MultiPose model when players > 1;
+  CPU x4 vs GPU chosen by a startup benchmark) -> One Euro smoothing + stable player slots ->
+  SurfaceView renderer (camera and game cover the screen; HUD: fps, prep ms, inference ms,
+  camera-to-pose ms). MoveNet's 17 keypoints are mapped into the 33-point layout.
 - Settings menu via touch or gamepad (Options/Start opens, Cross/A selects, Circle/B closes,
   d-pad as keys or HAT axes).
 - Crash report saved to disk and shown on next launch; "Share logs" from an in-memory ring buffer.
 - CI: `.github/workflows/build.yml` builds on every push to main, downloads
-  `pose_landmarker_lite.task` into assets, signs with a dev key kept in the Actions cache,
+  the three MoveNet `.tflite` models into assets, signs with a dev key kept in the Actions cache,
   and publishes a GitHub Release `build-N` with `OpenMotion-N.apk`.
-  (The workflow's "unpack uploaded source zip" step is a no-op leftover; it can be removed.)
 
 ## Target hardware
 - Primary: Samsung Galaxy S8 (SM-G950W, Snapdragon 835, 4 GB, Android 9, no ultrawide)

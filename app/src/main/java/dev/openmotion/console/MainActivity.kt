@@ -6,7 +6,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -38,7 +37,11 @@ class MainActivity : ComponentActivity() {
 
     private val worker: ExecutorService = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())
-    @Volatile private var tracker: PoseTracker? = null
+    /** Created, used and closed only on the camera analysis thread (GPU delegates need that). */
+    private var tracker: MoveNetTracker? = null
+    @Volatile private var trackerConfig: TrackerConfig? = null
+    @Volatile private var failedConfig: TrackerConfig? = null
+    @Volatile private var processorLabel = "-"
     @Volatile private var lastPose: PoseFrame? = null
     private val cameraFps = RateCounter()
     private val trackingFps = RateCounter()
@@ -72,11 +75,7 @@ class MainActivity : ComponentActivity() {
         setContentView(view)
         hideSystemBars()
 
-        camera = CameraController(
-            this,
-            onFrame = { bitmap, captureNanos, mirror -> onCameraFrame(bitmap, captureNanos, mirror) },
-            skipFrame = { tracker?.isBusy() ?: true },
-        )
+        camera = CameraController(this) { frame -> onCameraFrame(frame) }
         AppLog.i(DeviceInfo.summary(this))
 
         CrashReporter.consumeLastCrash(this)?.let { showReport("The last session crashed", it) }
@@ -96,8 +95,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         ui.removeCallbacksAndMessages(null)
+        camera.post { tracker?.close(); tracker = null }
         camera.release()
-        worker.execute { tracker?.close(); tracker = null }
         worker.shutdown()
         super.onDestroy()
     }
@@ -116,33 +115,52 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** (Re)creates the pose model off the UI thread; model loading takes a moment. */
+    /** Picks the model for the current settings; the camera thread swaps trackers on its next frame. */
     private fun rebuildTracker() {
         val players = settings.players
-        val gpu = settings.useGpu
-        val smooth = settings.smoothing
-        view.statusMessage = "Loading pose model..."
-        worker.execute {
-            tracker?.close()
-            tracker = null
-            lastPose = null
-            view.pose = null
-            try {
-                tracker = PoseTracker(applicationContext, players, gpu, smooth) { frame -> onPose(frame) }
-                view.statusMessage = null
-            } catch (t: Throwable) {
-                AppLog.e("Pose tracker failed to start", t)
-                view.statusMessage = "Pose model failed to load"
-                ui.post { showReport("Pose model failed to load", CrashReporter.stackTrace(t)) }
-            }
+        val model = when {
+            players > 1 -> PoseModel.MULTI
+            settings.accurateModel -> PoseModel.THUNDER
+            else -> PoseModel.LIGHTNING
         }
+        failedConfig = null
+        lastPose = null
+        view.pose = null
+        view.statusMessage = "Loading pose model..."
+        trackerConfig = TrackerConfig(model, settings.processor, settings.smoothing, players)
     }
 
-    private fun onCameraFrame(bitmap: Bitmap, captureNanos: Long, mirror: Boolean) {
+    /** Analysis thread: track the frame, then publish the camera image and pose together. */
+    private fun onCameraFrame(frame: CameraController.CameraFrame) {
         cameraFps.tick()
-        view.cameraMirrored = mirror
-        view.cameraFrame = bitmap
-        tracker?.submit(bitmap, captureNanos, mirror)
+        val config = trackerConfig ?: return
+        if (config == failedConfig) return
+        try {
+            var t = tracker
+            if (t == null || t.config != config) {
+                t?.close()
+                t = MoveNetTracker(applicationContext, config)
+                tracker = t
+            }
+            val pose = t.process(frame.rgba, frame.captureNanos, frame.mirror)
+            if (processorLabel != t.processorLabel) {
+                processorLabel = t.processorLabel
+                AppLog.i("Tracker ${config.model.label} on $processorLabel")
+            }
+            if (view.showCamera) {
+                view.cameraMirrored = frame.mirror
+                view.cameraFrame = frame.bitmap()
+            }
+            if (view.statusMessage == "Loading pose model...") view.statusMessage = null
+            onPose(pose)
+        } catch (t: Throwable) {
+            AppLog.e("Pose tracker failed", t)
+            failedConfig = config
+            tracker?.close()
+            tracker = null
+            view.statusMessage = "Pose model failed to load"
+            ui.post { showReport("Pose model failed", CrashReporter.stackTrace(t)) }
+        }
     }
 
     private fun onPose(frame: PoseFrame) {
@@ -154,11 +172,11 @@ class MainActivity : ComponentActivity() {
     private fun updateHud() {
         val f = lastPose
         val cam = camera.active
-        val t = tracker
+        val model = trackerConfig?.model?.label ?: "-"
         view.hudLines = listOf(
-            String.format(Locale.US, "Frames used %.0f/s | Tracking %.0f fps", cameraFps.rate(), trackingFps.rate()),
-            if (f != null) "Inference ${f.inferenceMs} ms | Camera-to-pose ${f.latencyMs} ms" else "Inference -",
-            "Players ${f?.players?.size ?: 0}/${settings.players} | ${t?.delegateName ?: "-"} | Smoothing ${onOff(settings.smoothing)}",
+            String.format(Locale.US, "Camera %.0f fps | Tracking %.0f fps", cameraFps.rate(), trackingFps.rate()),
+            if (f != null) "Prep ${f.prepMs} ms | Inference ${f.inferenceMs} ms | Camera-to-pose ${f.latencyMs} ms" else "Inference -",
+            "$model | $processorLabel | Players ${f?.players?.size ?: 0}/${settings.players} | Smoothing ${onOff(settings.smoothing)}",
             cam?.toString() ?: "Camera -",
             "Start: Cross / click | Menu: Options / Start button",
         )
@@ -166,18 +184,51 @@ class MainActivity : ComponentActivity() {
 
     // ---- Menu ----
 
-    private fun menuItems(): List<String> = listOf(
-        "Camera: ${if (settings.facing == CameraFacing.FRONT) "Front" else "Back (widest)"}",
-        "Players: ${settings.players}",
-        "Camera feed: ${onOff(settings.showCamera)}",
-        "Smoothing: ${onOff(settings.smoothing)}",
-        "Processor: ${if (settings.useGpu) "GPU" else "CPU"}",
-        "Stats overlay: ${onOff(settings.showHud)}",
-        "Round length: ${settings.roundSeconds} s",
-        "Start / restart game",
-        "Share logs",
-        "Close menu",
+    private class MenuEntry(val label: () -> String, val cycles: Boolean = false, val action: (direction: Int) -> Unit)
+
+    private val menuEntries: List<MenuEntry> = listOf(
+        MenuEntry({ "Camera: ${if (settings.facing == CameraFacing.FRONT) "Front" else "Back (widest)"}" }) {
+            settings.facing = if (settings.facing == CameraFacing.FRONT) CameraFacing.BACK else CameraFacing.FRONT
+            startCamera()
+        },
+        MenuEntry({ "Players: ${settings.players}" }, cycles = true) { d ->
+            settings.players = (settings.players - 1 + d).mod(Settings.MAX_PLAYERS) + 1
+            rebuildTracker()
+        },
+        MenuEntry({ "Model: ${if (settings.accurateModel) "Accurate (Thunder)" else "Fast (Lightning)"}" }) {
+            settings.accurateModel = !settings.accurateModel
+            rebuildTracker()
+        },
+        MenuEntry({ "Processor: ${settings.processor.name.lowercase().replaceFirstChar { it.uppercase() }}" }, cycles = true) { d ->
+            val all = Processor.values()
+            settings.processor = all[(settings.processor.ordinal + d).mod(all.size)]
+            rebuildTracker()
+        },
+        MenuEntry({ "Smoothing: ${onOff(settings.smoothing)}" }) {
+            settings.smoothing = !settings.smoothing
+            rebuildTracker()
+        },
+        MenuEntry({ "Camera feed: ${onOff(settings.showCamera)}" }) {
+            settings.showCamera = !settings.showCamera
+            view.showCamera = settings.showCamera
+        },
+        MenuEntry({ "Stats overlay: ${onOff(settings.showHud)}" }) {
+            settings.showHud = !settings.showHud
+            view.showHud = settings.showHud
+        },
+        MenuEntry({ "Round length: ${settings.roundSeconds} s" }, cycles = true) { d ->
+            val choices = Settings.ROUND_CHOICES
+            settings.roundSeconds = choices[(choices.indexOf(settings.roundSeconds) + d).mod(choices.size)]
+        },
+        MenuEntry({ "Start / restart game" }) {
+            closeMenu()
+            startGame()
+        },
+        MenuEntry({ "Share logs" }) { shareText("Open Motion logs", DeviceInfo.summary(this) + "\n\n" + AppLog.dump()) },
+        MenuEntry({ "Close menu" }) { closeMenu() },
     )
+
+    private fun menuItems(): List<String> = menuEntries.map { it.label() }
 
     private fun openMenu() {
         menuOpen = true
@@ -209,45 +260,9 @@ class MainActivity : ComponentActivity() {
         refreshMenu()
     }
 
-    /** [direction] lets left/right cycle the player count both ways. */
+    /** [direction] lets left/right cycle values both ways. */
     private fun activate(index: Int, direction: Int = 1) {
-        when (index) {
-            0 -> {
-                settings.facing = if (settings.facing == CameraFacing.FRONT) CameraFacing.BACK else CameraFacing.FRONT
-                startCamera()
-            }
-            1 -> {
-                settings.players = (settings.players - 1 + direction).mod(Settings.MAX_PLAYERS) + 1
-                rebuildTracker()
-            }
-            2 -> {
-                settings.showCamera = !settings.showCamera
-                view.showCamera = settings.showCamera
-            }
-            3 -> {
-                settings.smoothing = !settings.smoothing
-                rebuildTracker()
-            }
-            4 -> {
-                settings.useGpu = !settings.useGpu
-                rebuildTracker()
-            }
-            5 -> {
-                settings.showHud = !settings.showHud
-                view.showHud = settings.showHud
-            }
-            6 -> {
-                val choices = Settings.ROUND_CHOICES
-                settings.roundSeconds = choices[(choices.indexOf(settings.roundSeconds) + direction).mod(choices.size)]
-            }
-            7 -> {
-                closeMenu()
-                startGame()
-                return
-            }
-            8 -> shareText("Open Motion logs", DeviceInfo.summary(this) + "\n\n" + AppLog.dump())
-            9 -> closeMenu()
-        }
+        menuEntries[index].action(direction)
         refreshMenu()
     }
 
@@ -271,8 +286,8 @@ class MainActivity : ComponentActivity() {
         when {
             keyCode == KeyEvent.KEYCODE_DPAD_UP -> moveSelection(-1)
             keyCode == KeyEvent.KEYCODE_DPAD_DOWN -> moveSelection(1)
-            keyCode == KeyEvent.KEYCODE_DPAD_LEFT && menuIndex in CYCLE_ITEMS -> activate(menuIndex, -1)
-            keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && menuIndex in CYCLE_ITEMS -> activate(menuIndex, 1)
+            keyCode == KeyEvent.KEYCODE_DPAD_LEFT && menuEntries[menuIndex].cycles -> activate(menuIndex, -1)
+            keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && menuEntries[menuIndex].cycles -> activate(menuIndex, 1)
             isConfirm(keyCode) -> activate(menuIndex)
             keyCode == KeyEvent.KEYCODE_BUTTON_B || keyCode == KeyEvent.KEYCODE_BACK -> closeMenu()
             else -> return super.onKeyDown(keyCode, event)
@@ -291,8 +306,8 @@ class MainActivity : ComponentActivity() {
             if (menuOpen) {
                 if (hy < -0.5f && lastHatY >= -0.5f) moveSelection(-1)
                 if (hy > 0.5f && lastHatY <= 0.5f) moveSelection(1)
-                if (menuIndex in CYCLE_ITEMS && hx < -0.5f && lastHatX >= -0.5f) activate(menuIndex, -1)
-                if (menuIndex in CYCLE_ITEMS && hx > 0.5f && lastHatX <= 0.5f) activate(menuIndex, 1)
+                if (menuEntries[menuIndex].cycles && hx < -0.5f && lastHatX >= -0.5f) activate(menuIndex, -1)
+                if (menuEntries[menuIndex].cycles && hx > 0.5f && lastHatX <= 0.5f) activate(menuIndex, 1)
             }
             lastHatX = hx
             lastHatY = hy
@@ -356,9 +371,4 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun onOff(b: Boolean) = if (b) "On" else "Off"
-
-    private companion object {
-        /** Menu rows that cycle through values with d-pad left/right. */
-        val CYCLE_ITEMS = setOf(1, 6)
-    }
 }

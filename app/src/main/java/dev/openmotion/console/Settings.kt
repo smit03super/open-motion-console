@@ -25,9 +25,14 @@ class Settings(context: Context) {
         get() = prefs.getBoolean(KEY_SMOOTHING, true)
         set(value) = prefs.edit().putBoolean(KEY_SMOOTHING, value).apply()
 
-    var useGpu: Boolean
-        get() = prefs.getBoolean(KEY_GPU, true)
-        set(value) = prefs.edit().putBoolean(KEY_GPU, value).apply()
+    var processor: Processor
+        get() = runCatching { Processor.valueOf(prefs.getString(KEY_PROCESSOR, null) ?: "") }.getOrDefault(Processor.AUTO)
+        set(value) = prefs.edit().putString(KEY_PROCESSOR, value.name).apply()
+
+    /** Thunder: slower, more accurate single-pose model. */
+    var accurateModel: Boolean
+        get() = prefs.getBoolean(KEY_ACCURATE, false)
+        set(value) = prefs.edit().putBoolean(KEY_ACCURATE, value).apply()
 
     var showHud: Boolean
         get() = prefs.getBoolean(KEY_HUD, true)
@@ -46,7 +51,8 @@ class Settings(context: Context) {
         private const val KEY_PLAYERS = "players"
         private const val KEY_SHOW_CAMERA = "show_camera"
         private const val KEY_SMOOTHING = "smoothing"
-        private const val KEY_GPU = "use_gpu"
+        private const val KEY_PROCESSOR = "processor"
+        private const val KEY_ACCURATE = "accurate_model"
         private const val KEY_HUD = "show_hud"
     }
 }

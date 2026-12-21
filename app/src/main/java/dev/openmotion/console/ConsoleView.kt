@@ -198,7 +198,7 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
     private fun mapY(y: Float) = dest.top + y * dest.height()
 
     companion object {
-        private const val MIN_VISIBILITY = 0.5f
+        private const val MIN_VISIBILITY = 0.3f
         val PLAYER_COLORS = intArrayOf(
             Color.rgb(250, 204, 21),  // yellow
             Color.rgb(56, 189, 248),  // sky

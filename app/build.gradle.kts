@@ -20,6 +20,8 @@ android {
         targetSdk = 35
         versionCode = buildNumber
         versionName = "0.1.$buildNumber"
+        // Real phones and tablets only: drops x86 native libraries (smaller, faster install).
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
     signingConfigs {
@@ -51,7 +53,7 @@ android {
     }
 
     androidResources {
-        noCompress += "task"
+        noCompress += "tflite"
     }
 }
 
@@ -64,5 +66,10 @@ dependencies {
     implementation("androidx.camera:camera-camera2:$camerax")
     implementation("androidx.camera:camera-lifecycle:$camerax")
 
-    implementation("com.google.mediapipe:tasks-vision:0.10.14")
+    val tflite = "2.16.1"
+    implementation("org.tensorflow:tensorflow-lite:$tflite")
+    implementation("org.tensorflow:tensorflow-lite-gpu:$tflite")
+    implementation("org.tensorflow:tensorflow-lite-gpu-api:$tflite")
+
+    testImplementation("junit:junit:4.13.2")
 }

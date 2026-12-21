@@ -8,6 +8,8 @@ import android.os.Process
 import android.os.SystemClock
 import android.util.Range
 import android.util.Size
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import androidx.activity.ComponentActivity
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraInfo
@@ -32,11 +34,22 @@ import kotlin.math.atan
  */
 class CameraController(
     private val activity: ComponentActivity,
-    /** [mirror] is true for the front camera: the bitmap is NOT flipped, landmarks/display must be. */
-    private val onFrame: (bitmap: Bitmap, captureNanos: Long, mirror: Boolean) -> Unit,
-    /** Checked before any pixel work; return true to drop the frame (consumer is still busy). */
-    private val skipFrame: () -> Boolean,
+    /** Runs on the analysis thread; the frame's pixels are only valid until it returns. */
+    private val onFrame: (CameraFrame) -> Unit,
 ) {
+    /**
+     * One camera frame. [mirror] is true for the front camera: pixels are NOT flipped, so landmark x
+     * and the displayed image must be. [bitmap] copies the pixels for display (call only if needed).
+     */
+    class CameraFrame(
+        val rgba: RgbaFrame,
+        val captureNanos: Long,
+        val mirror: Boolean,
+        private val displayBitmap: () -> Bitmap,
+    ) {
+        fun bitmap(): Bitmap = displayBitmap()
+    }
+
     data class CameraDesc(val id: String, val facing: CameraFacing, val horizontalFovDeg: Float) {
         override fun toString(): String = String.format(
             Locale.US, "%s camera %s, %.0f° FOV",
@@ -53,6 +66,7 @@ class CameraController(
     private val buffers = arrayOfNulls<Bitmap>(BUFFER_COUNT)
     private var nextBuffer = 0
     @Volatile private var mirror = false
+    @Volatile private var sensorClockIsRealtime = false
     @Volatile var active: CameraDesc? = null
         private set
 
@@ -104,6 +118,10 @@ class CameraController(
             .build()
 
         mirror = chosen.facing == CameraFacing.FRONT
+        sensorClockIsRealtime = provider.availableCameraInfos
+            .firstOrNull { Camera2CameraInfo.from(it).cameraId == chosen.id }
+            ?.let { Camera2CameraInfo.from(it).getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) }
+            ?.let { it == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME } ?: false
         analysis.setAnalyzer(executor) { proxy -> handle(proxy) }
         provider.bindToLifecycle(activity, selector, analysis)
         active = chosen
@@ -136,10 +154,24 @@ class CameraController(
     }
 
     private fun handle(proxy: ImageProxy) {
-        val captureNanos = SystemClock.elapsedRealtimeNanos()
+        // Sensor timestamp (true capture time) when its clock is comparable to ours.
+        val captureNanos = if (sensorClockIsRealtime) proxy.imageInfo.timestamp else SystemClock.elapsedRealtimeNanos()
         try {
-            if (skipFrame()) return
-            onFrame(toUpright(proxy), captureNanos, mirror)
+            val rotation = proxy.imageInfo.rotationDegrees
+            val plane = proxy.planes[0]
+            if (rotation == 0 && plane.pixelStride == 4 && plane.rowStride == proxy.width * 4) {
+                val rgba = RgbaFrame(plane.buffer, proxy.width, proxy.height, plane.rowStride)
+                onFrame(CameraFrame(rgba, captureNanos, mirror) { copyToBuffer(rgba) })
+            } else {
+                // Rare path (rotated sensor): rotate once, then hand over tightly packed pixels.
+                val src = proxy.toBitmap()
+                val m = Matrix().apply { postRotate(rotation.toFloat()) }
+                val upright = Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, false)
+                val packed = ByteBuffer.allocateDirect(upright.byteCount).order(ByteOrder.nativeOrder())
+                upright.copyPixelsToBuffer(packed)
+                val rgba = RgbaFrame(packed, upright.width, upright.height, upright.width * 4)
+                onFrame(CameraFrame(rgba, captureNanos, mirror) { upright })
+            }
         } catch (t: Throwable) {
             AppLog.e("Frame conversion failed", t)
         } finally {
@@ -147,26 +179,23 @@ class CameraController(
         }
     }
 
-    /** Copies into a reused buffer when possible; only rotated frames allocate. */
-    private fun toUpright(proxy: ImageProxy): Bitmap {
-        val rotation = proxy.imageInfo.rotationDegrees
-        val plane = proxy.planes[0]
-        if (rotation == 0 && plane.pixelStride == 4 && plane.rowStride == proxy.width * 4) {
-            val slot = nextBuffer
-            nextBuffer = (nextBuffer + 1) % BUFFER_COUNT
-            var bmp = buffers[slot]
-            if (bmp == null || bmp.width != proxy.width || bmp.height != proxy.height) {
-                bmp = Bitmap.createBitmap(proxy.width, proxy.height, Bitmap.Config.ARGB_8888)
-                buffers[slot] = bmp
-            }
-            plane.buffer.rewind()
-            bmp.copyPixelsFromBuffer(plane.buffer)
-            return bmp
+    /** Copies the frame into one of a few reused bitmaps so the renderer can hold on to it. */
+    private fun copyToBuffer(frame: RgbaFrame): Bitmap {
+        val slot = nextBuffer
+        nextBuffer = (nextBuffer + 1) % BUFFER_COUNT
+        var bmp = buffers[slot]
+        if (bmp == null || bmp.width != frame.rowStride / 4 || bmp.height != frame.height) {
+            bmp = Bitmap.createBitmap(frame.rowStride / 4, frame.height, Bitmap.Config.ARGB_8888)
+            buffers[slot] = bmp
         }
-        val src = proxy.toBitmap()
-        if (rotation == 0) return src
-        val m = Matrix().apply { postRotate(rotation.toFloat()) }
-        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, false)
+        frame.buffer.rewind()
+        bmp.copyPixelsFromBuffer(frame.buffer)
+        return bmp
+    }
+
+    /** Runs [task] on the analysis thread (where trackers must be created and closed). */
+    fun post(task: () -> Unit) {
+        runCatching { executor.execute(task) }
     }
 
     fun release() {
