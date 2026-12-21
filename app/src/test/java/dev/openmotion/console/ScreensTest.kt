@@ -38,7 +38,7 @@ class ScreensTest {
         override var level = MotionGame.Level.NORMAL
         var tracked = 1
         override fun trackPlayers(count: Int) { tracked = count }
-        override fun settingsRows() = List(13) { Shell.SettingRow("Setting $it", if (it < 10) "On" else null) {} }
+        override fun settingsRows() = List(12) { Shell.SettingRow("Setting $it", if (it < 9) "On" else null) {} }
     }
 
     private val context: Context get() = ApplicationProvider.getApplicationContext()

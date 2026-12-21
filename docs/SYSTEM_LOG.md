@@ -366,3 +366,10 @@ Fixed: after a camera restart the old manual exposure could stay on; every bind 
 
 **Checks**: 43 unit tests pass; all four models load and run. Not run on a device. Local APK 37.2 MB: the two int8
 models added about 10 MB, more than minifying saved.
+
+---
+
+## 2026-12-21: Accurate tracking option removed
+
+**Build 17**: CI passed. **Changed**: at the user's request, removed MoveNet Thunder and the "One-player tracking"
+setting; Lightning (float16 on GPU, int8 on CPU) is the only model. APK 37.2 MB -> 17.5 MB. 43 unit tests pass.

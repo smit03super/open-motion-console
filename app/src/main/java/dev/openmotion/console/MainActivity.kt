@@ -170,19 +170,14 @@ class MainActivity : ComponentActivity(), Shell.Host {
 
     private fun sizeKey(): Long = (preview.width.toLong() shl 32) or preview.height.toLong()
 
-    /** Picks the model for the current settings; the camera thread swaps trackers on its next frame. */
+    /** Applies the current tracking settings; the camera thread swaps trackers on its next frame. */
     private fun rebuildTracker() {
-        val model = modelFor(trackedPlayers)
         failedConfig = null
         lastPose = null
         view.pose = null
         view.statusMessage = LOADING
-        trackerConfig = TrackerConfig(model, settings.processor, settings.smoothing, ++trackerGeneration)
+        trackerConfig = TrackerConfig(PoseModel.LIGHTNING, settings.processor, settings.smoothing, ++trackerGeneration)
     }
-
-    /** Two players always use the fast model: two passes of the accurate one would halve the frame rate. */
-    private fun modelFor(players: Int) =
-        if (settings.accurateModel && players == 1) PoseModel.THUNDER else PoseModel.LIGHTNING
 
     /** Analysis thread: track the frame and publish the pose. */
     private fun onCameraFrame(frame: CameraController.CameraFrame) {
@@ -247,10 +242,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
     override var level: MotionGame.Level by settings::level
 
     override fun trackPlayers(count: Int) {
-        if (count == trackedPlayers) return
-        val modelChanges = modelFor(count) != modelFor(trackedPlayers)
         trackedPlayers = count
-        if (modelChanges && trackerConfig != null) rebuildTracker()
     }
 
     override fun settingsRows(): List<Shell.SettingRow> = listOf(
@@ -271,10 +263,6 @@ class MainActivity : ComponentActivity(), Shell.Host {
         Shell.SettingRow("Sharp motion (turn off if the picture is too dark)", onOff(settings.sharpMotion)) {
             settings.sharpMotion = !settings.sharpMotion
             startCamera()
-        },
-        Shell.SettingRow("One-player tracking", if (settings.accurateModel) "Accurate" else "Fast") {
-            settings.accurateModel = !settings.accurateModel
-            rebuildTracker()
         },
         Shell.SettingRow("Processor", settings.processor.name.lowercase().replaceFirstChar { it.uppercase() }) { d ->
             settings.processor = Processor.values().asList().step(settings.processor, d)

@@ -25,7 +25,6 @@ enum class Processor { AUTO, CPU, GPU }
  */
 enum class PoseModel(val asset: String, val cpuAsset: String, val inW: Int, val inH: Int, val label: String) {
     LIGHTNING("movenet_lightning.tflite", "movenet_lightning_int8.tflite", 192, 192, "MoveNet Lightning"),
-    THUNDER("movenet_thunder.tflite", "movenet_thunder_int8.tflite", 256, 256, "MoveNet Thunder"),
 }
 
 /** [generation] changes on every rebuild request, so an identical config still gets a fresh tracker. */

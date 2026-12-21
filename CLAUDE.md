@@ -21,7 +21,7 @@ device test results the user reported, decisions made, and open issues. Read it 
   do not blur; falls back to automatic when too dark or unsupported ("Sharp motion" setting).
 - `RenderScale`: overlay drawn at up to 1080 lines, 720 if a game keeps missing refreshes. Menus track every
   other camera frame to keep the phone cool.
-- Analysis -> `MoveNetTracker`, run synchronously on the camera thread. Single-pose Lightning/Thunder
+- Analysis -> `MoveNetTracker`, run synchronously on the camera thread. Single-pose Lightning
   only, max 2 players. Each player is a `Subject` with a fixed slot and own body crop (P1 searches
   screen left, P2 right; `SubjectTracking` drops duplicates). Two players = two Lightning passes per
   frame; a second CPU engine runs one in parallel unless a one-time benchmark says it is clearly slower
