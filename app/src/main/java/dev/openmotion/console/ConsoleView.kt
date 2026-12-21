@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.SystemClock
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 
@@ -38,6 +39,8 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
     private val panelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 10, 10, 30) }
     private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(255, 250, 204, 21) }
     private val dest = RectF()
+    val game = SliceGame()
+    private val gameRenderer = GameRenderer(PLAYER_COLORS)
 
     init {
         holder.addCallback(this)
@@ -102,6 +105,11 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
         val unit = h / 100f
         frame?.players?.forEach { drawPlayer(c, it, unit) }
 
+        synchronized(game) {
+            game.update(SystemClock.elapsedRealtimeNanos(), frame, imgW / imgH)
+            gameRenderer.draw(c, game, dest)
+        }
+
         textPaint.textSize = unit * 3.2f
         if (showHud) drawHud(c, unit)
 
@@ -150,7 +158,7 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
 
     private fun drawMenu(c: Canvas, m: MenuState, w: Float, h: Float, unit: Float) {
         textPaint.textSize = unit * 4.2f
-        val rowH = unit * 8f
+        val rowH = unit * 7f
         val panelW = w * 0.42f
         val panelH = rowH * (m.items.size + 1) + unit * 2
         val left = (w - panelW) / 2f
@@ -179,7 +187,7 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
 
     companion object {
         private const val MIN_VISIBILITY = 0.5f
-        private val PLAYER_COLORS = intArrayOf(
+        val PLAYER_COLORS = intArrayOf(
             Color.rgb(250, 204, 21),  // yellow
             Color.rgb(56, 189, 248),  // sky
             Color.rgb(244, 114, 182), // pink

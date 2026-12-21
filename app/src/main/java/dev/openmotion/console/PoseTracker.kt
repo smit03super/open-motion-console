@@ -121,6 +121,7 @@ class PoseTracker(
                 imageHeight = info.height,
                 inferenceMs = (now - info.submitNanos) / 1_000_000,
                 latencyMs = (now - info.captureNanos) / 1_000_000,
+                timestampNanos = now,
             )
         )
     }

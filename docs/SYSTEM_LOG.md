@@ -49,3 +49,28 @@ Each session appends: what changed, build number and CI result, device results, 
 
 **Next**
 - Install the latest build on the S8 via DeX, report HUD numbers, then start milestone 2 (slicing game).
+
+---
+
+## 2026-12-21: Milestone 2, Lantern Slash
+
+**Changes**
+- `SliceGame.kt`: original slicing game. Lanterns arc up, wrist segments between pose frames slice them
+  (swipe speed threshold 1.2 heights/s, hit radius + 0.02 pad), thunder orbs cost 25 points and reset combo,
+  per-player combo multiplier (x1..x5), multi-slice bonus, 60/75/90 s rounds, difficulty ramps over the round.
+  1-4 players, each scored by tracked slot.
+- `GameRenderer.kt`: lanterns, split halves, wrist trails, popups, scoreboard, timer, ready/result overlays.
+- Controls: Cross/A or mouse click starts/restarts when idle; Options/Start opens the menu (game pauses);
+  mouse click during a round opens the menu. Menu gained "Round length" and "Start / restart game";
+  d-pad left/right cycles Players and Round length.
+- `PoseFrame.timestampNanos` added so swipe speed uses real frame timing.
+
+**Build**
+- Compiles locally (`compileDebugKotlin`). CI build number pending push to main.
+
+**Open issues**
+- Still need S8 HUD numbers (fps, inference, camera-to-pose, GPU/CPU) before tuning One Euro or hit thresholds.
+- Swipe threshold, lantern size, gravity are untested on device; expect tuning after first play test.
+- DeX fullscreen/focus behaviour still unverified.
+- Workflow "unpack uploaded source zip" step is still a no-op leftover.
+
