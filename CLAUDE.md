@@ -26,12 +26,15 @@ device test results the user reported, decisions made, and open issues. Read it 
   screen left, P2 right; `SubjectTracking` drops duplicates). Two players = two Lightning passes per
   frame; a second CPU engine runs one in parallel unless a one-time benchmark says it is clearly slower
   (it frees the GPU for drawing), and `Pace` makes players take turns when tracking is still too heavy.
-  CPU threads vs GPU also chosen by benchmark. The number of players is set by the lobby
+  CPU threads vs GPU also chosen by benchmark. CPU engines use int8 MoveNet, the GPU float16
+  (`PoseModel.cpuAsset`, falls back to float16). Each two-player pass greys out the other player's torso,
+  and `SubjectTracking.resolveLimbs` keeps arms on the right person. The number of players is set by the lobby
   (`Shell.Host.trackPlayers`), menus track one person. MoveNet's 17 keypoints map into 33 points.
 - Games aim with `LEFT_HAND`/`RIGHT_HAND` (estimated beyond the wrist from the forearm), not the wrist.
   Timing is judged minus `inputLag` (camera and TV delay).
-- `PlayerSmoother`: One Euro per slot; hands predicted over the measured camera-to-pose latency and
-  extrapolated per render frame. It never assigns slots.
+- `PlayerSmoother`: One Euro per slot; hands predicted up to 30 ms (camera-to-pose latency) and
+  extrapolated only across the time since the last pose, so they stay on the camera picture. It never assigns slots.
+- Preview and analysis share the PreviewView's `ViewPort`; landmarks are normalized to the visible crop.
 - `ConsoleView`: transparent SurfaceView overlay drawn once per vsync (Choreographer on its own thread).
 - UI (`Shell`): home, lobby (1/2 players, named `Profiles`, difficulty), rename, settings, scores,
   pause, results. Buttons register as they draw; d-pad focus is spatial, so new screens need no
@@ -41,9 +44,10 @@ device test results the user reported, decisions made, and open issues. Read it 
   players to be in view and freeze when nobody is. Sound and music are synthesized (`Audio`, `Synth`).
 - Crash report saved to disk and shown on next launch; "Share logs" from an in-memory ring buffer.
 - CI: `.github/workflows/build.yml` builds on every push to main, downloads
-  the two MoveNet `.tflite` models into assets, runs the unit tests, builds the **release** variant
-  (not debuggable: debuggable APKs run much slower; R8 removes unused code but keeps names, see
-  `app/proguard-rules.pro`: anything native code or reflection looks up by name needs a keep rule there), signs with a dev key kept in the Actions cache,
+  the MoveNet `.tflite` models (float16 + int8) into assets, checks them with `tools/check_models.py`, runs the unit
+  tests, builds the **release** variant (not debuggable: debuggable APKs run much slower; R8 removes unused code but
+  keeps names, see `app/proguard-rules.pro`: anything native code or reflection looks up by name needs a keep rule
+  there), signs with a dev key kept in the Actions cache,
   and publishes a GitHub Release `build-N` with `OpenMotion-N.apk`.
 
 - Tests: `ScreensTest` plays every game with simulated bodies and draws all screens with real Skia

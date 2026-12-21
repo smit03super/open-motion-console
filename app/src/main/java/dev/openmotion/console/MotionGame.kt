@@ -354,7 +354,8 @@ abstract class MotionGame(
     /** Where the hand is right now: moved on along its velocity since the last pose. */
     protected fun handX(h: Hand) = h.x + h.vx * handAhead(h)
     protected fun handY(h: Hand) = h.y + h.vy * handAhead(h)
-    private fun handAhead(h: Hand) = ((nowNanos - h.nanos) / 1e9f + DISPLAY_S).coerceIn(0f, MAX_EXTRAPOLATE_S)
+    /** Only bridges the time since the last pose; the hand stays on the player in the camera picture. */
+    private fun handAhead(h: Hand) = ((nowNanos - h.nanos) / 1e9f).coerceIn(0f, MAX_EXTRAPOLATE_S)
     protected fun handLive(h: Hand) = h.valid && nowNanos - h.nanos < HAND_STALE_NANOS
 
     /** True if either hand of [slot] is within [r] of (x, y) now. */
@@ -566,8 +567,6 @@ abstract class MotionGame(
         private const val COUNTDOWN_S = 3f
         private const val RESUME_S = 2f
         private const val MIN_REACH = 0.14f
-        /** Time for a drawn frame to appear on screen, covered by hand prediction. */
-        private const val DISPLAY_S = 0.016f
 
         private fun ceilInt(v: Float) = kotlin.math.ceil(v.toDouble()).toInt()
 
@@ -580,7 +579,7 @@ abstract class MotionGame(
         private const val BODY_SMOOTH = 0.2f
         private const val BODY_STALE_NANOS = 1_500_000_000L
         private const val HAND_STALE_NANOS = 300_000_000L
-        private const val MAX_EXTRAPOLATE_S = 0.06f
+        private const val MAX_EXTRAPOLATE_S = 0.04f
 
         /** x1 for combos 1-7, then +1 every 8 hits, up to x4. */
         fun multiplier(combo: Int): Int = 1 + min(max(combo - 1, 0) / 8, 3)

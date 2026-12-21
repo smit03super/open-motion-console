@@ -20,6 +20,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import androidx.core.view.doOnLayout
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -95,6 +96,10 @@ class MainActivity : ComponentActivity(), Shell.Host {
             addView(view, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         })
         hideSystemBars()
+        // DeX windows can be resized; keep the tracker's crop equal to what the screen shows.
+        preview.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (boundSize != 0L && sizeKey() != boundSize) preview.post { bindCamera() }
+        }
 
         camera = CameraController(this) { frame -> onCameraFrame(frame) }
         AppLog.i(DeviceInfo.summary(this))
@@ -136,12 +141,22 @@ class MainActivity : ComponentActivity(), Shell.Host {
         startCamera()
     }
 
+    /** Preview size the camera was last bound for; a new window size needs a new viewport. */
+    private var boundSize = 0L
+
     private fun startCamera() {
+        // The viewport comes from the preview's laid-out size, so bind once it has one.
+        preview.doOnLayout { bindCamera() }
+    }
+
+    private fun bindCamera() {
+        boundSize = sizeKey()
         val surface = if (settings.showCamera) preview.surfaceProvider else null
         camera.start(
             settings.facing,
             surface,
             settings.sharpMotion,
+            viewPort = { preview.viewPort },
             onBound = { desc ->
                 // PreviewView already mirrors the front camera; mirror the back one too so both act like a mirror.
                 preview.scaleX = if (desc.facing == CameraFacing.BACK) -1f else 1f
@@ -152,6 +167,8 @@ class MainActivity : ComponentActivity(), Shell.Host {
             },
         )
     }
+
+    private fun sizeKey(): Long = (preview.width.toLong() shl 32) or preview.height.toLong()
 
     /** Picks the model for the current settings; the camera thread swaps trackers on its next frame. */
     private fun rebuildTracker() {
@@ -183,14 +200,14 @@ class MainActivity : ComponentActivity(), Shell.Host {
                 tracker = t
             }
             t.players = trackedPlayers
-            val pose = t.process(frame.rgba, frame.captureNanos, frame.mirror)
+            val pose = t.process(frame.rgba, frame.captureNanos, frame.mirror, frame.visible)
             if (processorLabel != t.processorLabel) {
                 processorLabel = t.processorLabel
                 AppLog.i("Tracker ${config.model.label} on $processorLabel")
             }
             if (view.statusMessage == LOADING) view.statusMessage = null
-            view.imageWidth = frame.rgba.width
-            view.imageHeight = frame.rgba.height
+            view.imageWidth = pose.imageWidth
+            view.imageHeight = pose.imageHeight
             trackingFps.tick()
             lastPose = pose
             view.pose = pose
