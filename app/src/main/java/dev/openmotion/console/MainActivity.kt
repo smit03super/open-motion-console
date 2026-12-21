@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -71,7 +72,11 @@ class MainActivity : ComponentActivity() {
         setContentView(view)
         hideSystemBars()
 
-        camera = CameraController(this) { bitmap, captureNanos -> onCameraFrame(bitmap, captureNanos) }
+        camera = CameraController(
+            this,
+            onFrame = { bitmap, captureNanos, mirror -> onCameraFrame(bitmap, captureNanos, mirror) },
+            skipFrame = { tracker?.isBusy() ?: true },
+        )
         AppLog.i(DeviceInfo.summary(this))
 
         CrashReporter.consumeLastCrash(this)?.let { showReport("The last session crashed", it) }
@@ -133,10 +138,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun onCameraFrame(bitmap: Bitmap, captureNanos: Long) {
+    private fun onCameraFrame(bitmap: Bitmap, captureNanos: Long, mirror: Boolean) {
         cameraFps.tick()
+        view.cameraMirrored = mirror
         view.cameraFrame = bitmap
-        tracker?.submit(bitmap, captureNanos)
+        tracker?.submit(bitmap, captureNanos, mirror)
     }
 
     private fun onPose(frame: PoseFrame) {
@@ -150,7 +156,7 @@ class MainActivity : ComponentActivity() {
         val cam = camera.active
         val t = tracker
         view.hudLines = listOf(
-            String.format(Locale.US, "Camera %.0f fps | Tracking %.0f fps", cameraFps.rate(), trackingFps.rate()),
+            String.format(Locale.US, "Frames used %.0f/s | Tracking %.0f fps", cameraFps.rate(), trackingFps.rate()),
             if (f != null) "Inference ${f.inferenceMs} ms | Camera-to-pose ${f.latencyMs} ms" else "Inference -",
             "Players ${f?.players?.size ?: 0}/${settings.players} | ${t?.delegateName ?: "-"} | Smoothing ${onOff(settings.smoothing)}",
             cam?.toString() ?: "Camera -",
@@ -316,6 +322,11 @@ class MainActivity : ComponentActivity() {
 
     private fun hideSystemBars() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= 28) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         WindowInsetsControllerCompat(window, window.decorView).apply {
             hide(WindowInsetsCompat.Type.systemBars())
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE

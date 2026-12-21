@@ -21,7 +21,15 @@
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
             android:exported="true"
+            android:resizeableActivity="true"
             android:screenOrientation="sensorLandscape">
+            <!-- Freeform/DeX: open maximized instead of a small phone-sized window. -->
+            <layout
+                android:defaultWidth="100%"
+                android:defaultHeight="100%"
+                android:gravity="center"
+                android:minWidth="480dp"
+                android:minHeight="270dp" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

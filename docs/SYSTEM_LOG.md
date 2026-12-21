@@ -74,3 +74,29 @@ Each session appends: what changed, build number and CI result, device results, 
 - DeX fullscreen/focus behaviour still unverified.
 - Workflow "unpack uploaded source zip" step is still a no-op leftover.
 
+---
+
+## 2026-12-21: Tracking efficiency, full-screen rendering, DeX window
+
+**Changes**
+- Camera: frames are dropped before any pixel work while the tracker is busy; upright frames are copied
+  into 3 reused bitmaps (no per-frame allocation, no mirror copy); front-camera mirroring moved to
+  landmark x and the draw call; camera thread at urgent-display priority; AE fps range of 30+ requested
+  (shorter exposure, fresher frames); render thread at display priority.
+- Tracking: wrists and hands use a much more responsive One Euro filter (min cutoff 2.5, beta 12);
+  presence/tracking confidence 0.4 so the fast landmark tracker stays locked during swipes.
+- Rendering: camera and game now cover the whole screen (center crop) instead of a 4:3 letterbox; pose and
+  game coordinates use the same mapping. HUD "Camera fps" renamed "Frames used" (it now counts only frames
+  handed to the tracker).
+- DeX: manifest `resizeableActivity=true` and `<layout>` default size 100% x 100%; cutout mode short edges.
+
+**Build**
+- Compiles locally. CI result pending merge to main.
+
+**Open issues**
+- None of this is measured on the S8 yet. Need HUD numbers before and after (Tracking fps, Inference ms,
+  Camera-to-pose ms, GPU/CPU).
+- DeX maximize behaviour is a best-effort manifest fix; confirm on device. If the window still opens small,
+  report its size and I will add a maximize path.
+- Multi-pose (Players > 1) disables MediaPipe's fast tracker path; keep Players at 1 on the S8 if fps is low.
+

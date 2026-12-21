@@ -52,6 +52,16 @@ class SliceGame(private val rng: Random = Random.Default) {
         var age = 0f
     }
 
+    /** Maps normalized pose coordinates (0..1) into world units: world = off + pose * scale. */
+    class CameraMap(var offX: Float, var offY: Float, var scaleX: Float, var scaleY: Float) {
+        fun set(offX: Float, offY: Float, scaleX: Float, scaleY: Float) {
+            this.offX = offX
+            this.offY = offY
+            this.scaleX = scaleX
+            this.scaleY = scaleY
+        }
+    }
+
     class TrailPoint(val x: Float, val y: Float, val nanos: Long)
 
     class PlayerState(val slot: Int) {
@@ -92,6 +102,7 @@ class SliceGame(private val rng: Random = Random.Default) {
     private val playerStates = HashMap<Int, PlayerState>()
     private val hands = HashMap<Int, Hand>()
 
+    private val cameraMap = CameraMap(0f, 0f, 4f / 3f, 1f)
     private var lastUpdateNanos = 0L
     private var lastFrame: PoseFrame? = null
     private var spawnTimer = 0f
@@ -120,11 +131,12 @@ class SliceGame(private val rng: Random = Random.Default) {
     }
 
     @Synchronized
-    fun update(nowNanos: Long, frame: PoseFrame?, aspect: Float) {
+    fun update(nowNanos: Long, frame: PoseFrame?, aspect: Float, map: CameraMap) {
         val dt = if (lastUpdateNanos == 0L) 0f else ((nowNanos - lastUpdateNanos) / 1e9f).coerceIn(0f, MAX_DT)
         lastUpdateNanos = nowNanos
         this.nowNanos = nowNanos
         this.aspect = aspect.coerceIn(0.5f, 3f)
+        cameraMap.set(map.offX, map.offY, map.scaleX, map.scaleY)
         if (paused) return
 
         if (frame != null && frame !== lastFrame) {
@@ -168,8 +180,8 @@ class SliceGame(private val rng: Random = Random.Default) {
                     hand.valid = false
                     continue
                 }
-                val x = joint.x * aspect
-                val y = joint.y
+                val x = cameraMap.offX + joint.x * cameraMap.scaleX
+                val y = cameraMap.offY + joint.y * cameraMap.scaleY
                 if (hand.valid) {
                     val segDt = (stamp - hand.nanos) / 1e9f
                     if (segDt > MIN_SEG_DT && segDt <= MAX_SEG_DT) {

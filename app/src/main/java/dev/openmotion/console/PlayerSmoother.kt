@@ -6,8 +6,8 @@ package dev.openmotion.console
  */
 class PlayerSmoother {
     private class Track(val slot: Int, var cx: Float, var cy: Float, var lastSeenNanos: Long) {
-        val fx = Array(PoseTopology.COUNT) { OneEuroFilter() }
-        val fy = Array(PoseTopology.COUNT) { OneEuroFilter() }
+        val fx = Array(PoseTopology.COUNT) { newFilter(it) }
+        val fy = Array(PoseTopology.COUNT) { newFilter(it) }
     }
 
     private val tracks = mutableListOf<Track>()
@@ -70,6 +70,12 @@ class PlayerSmoother {
     }
 
     companion object {
+        /** Hands drive the game: follow fast swings with almost no lag; body joints stay calmer. */
+        private fun newFilter(joint: Int) = when (joint) {
+            15, 16, 17, 18, 19, 20, 21, 22 -> OneEuroFilter(minCutoff = 2.5, beta = 12.0)
+            else -> OneEuroFilter(minCutoff = 1.2, beta = 3.0)
+        }
+
         private const val TRACK_TIMEOUT_NANOS = 1_000_000_000L
         private const val MATCH_DIST2 = 0.25f * 0.25f
     }

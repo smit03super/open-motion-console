@@ -27,7 +27,7 @@ class PoseTracker(
     private val onFrame: (PoseFrame) -> Unit,
 ) : Closeable {
 
-    private class Pending(val captureNanos: Long, val submitNanos: Long, val width: Int, val height: Int)
+    private class Pending(val captureNanos: Long, val submitNanos: Long, val width: Int, val height: Int, val mirror: Boolean)
 
     private val busy = AtomicBoolean(false)
     @Volatile private var busySinceMs = 0L
@@ -66,16 +66,24 @@ class PoseTracker(
             .setRunningMode(RunningMode.LIVE_STREAM)
             .setNumPoses(numPoses)
             .setMinPoseDetectionConfidence(0.5f)
-            .setMinPosePresenceConfidence(0.5f)
-            .setMinTrackingConfidence(0.5f)
+            // Lower presence/tracking thresholds keep the fast landmark tracker locked during quick
+            // swipes instead of falling back to the slower full-frame detector.
+            .setMinPosePresenceConfidence(0.4f)
+            .setMinTrackingConfidence(0.4f)
             .setResultListener { result: PoseLandmarkerResult, _: MPImage -> onResult(result) }
             .setErrorListener { e: RuntimeException -> onError(e) }
             .build()
         return PoseLandmarker.createFromOptions(context, options)
     }
 
-    /** Called from the camera thread. Returns false if the frame was dropped. */
-    fun submit(bitmap: Bitmap, captureNanos: Long): Boolean {
+    /** True while a frame is being processed; callers should skip frame preparation then. */
+    fun isBusy(): Boolean = busy.get() && SystemClock.uptimeMillis() - busySinceMs <= STALL_TIMEOUT_MS
+
+    /**
+     * Called from the camera thread. Returns false if the frame was dropped.
+     * [mirror] flips landmark x so the (unmirrored) bitmap can be shown mirrored without a copy.
+     */
+    fun submit(bitmap: Bitmap, captureNanos: Long, mirror: Boolean): Boolean {
         if (closed) return false
         val nowMs = SystemClock.uptimeMillis()
         if (!busy.compareAndSet(false, true)) {
@@ -91,7 +99,7 @@ class PoseTracker(
         val ts = if (nowMs <= lastTimestampMs) lastTimestampMs + 1 else nowMs
         lastTimestampMs = ts
         if (pending.size > 8) pending.keys.filter { it < ts - 2_000 }.forEach { pending.remove(it) }
-        pending[ts] = Pending(captureNanos, SystemClock.elapsedRealtimeNanos(), bitmap.width, bitmap.height)
+        pending[ts] = Pending(captureNanos, SystemClock.elapsedRealtimeNanos(), bitmap.width, bitmap.height, mirror)
 
         return try {
             landmarker.detectAsync(BitmapImageBuilder(bitmap).build(), ts)
@@ -111,7 +119,7 @@ class PoseTracker(
 
         val now = SystemClock.elapsedRealtimeNanos()
         val raw = result.landmarks().map { landmarks ->
-            landmarks.map { lm -> Joint(lm.x(), lm.y(), lm.visibility().orElse(1f)) }
+            landmarks.map { lm -> Joint(if (info.mirror) 1f - lm.x() else lm.x(), lm.y(), lm.visibility().orElse(1f)) }
         }
         val players = smoother.update(raw, now, smoothing)
         onFrame(
