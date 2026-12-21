@@ -170,3 +170,38 @@ Bitmap input and async hand-off cost too much on the S8's Snapdragon 835.
 - Still no device numbers. The real bottleneck on the S8 (inference vs camera conversion vs render) is unknown;
   the HUD now shows each stage separately so the next report can pinpoint it.
 
+---
+
+## 2026-12-21: Console UI, five games, display path rework
+
+**Device results reported (build 7, S8 in DeX, back camera)**
+- Render 60 fps, Camera 30 fps, Tracking 29 fps; Prep 2 ms, Inference 15 ms (GPU chosen by auto
+  tuning), Camera-to-pose 26 ms, Pose-to-draw 12 ms. Lantern Slash round: 350 pts, 45 sliced.
+- Conclusion: tracking already runs at camera rate; the model is no longer the bottleneck.
+
+**Decisions**
+- Camera image now goes through CameraX Preview into PreviewView (GPU composited) instead of copying
+  every analysis frame into a Bitmap; the overlay SurfaceView is transparent and on top.
+- Analysis 640x360 (16:9, same field of view as the preview and the TV) instead of 640x480.
+- Camera asks for its highest steady frame-rate range (60 fps if offered; falls back if binding fails).
+- Hands predicted 35 ms ahead in the smoother and extrapolated per 60 fps render frame.
+- All audio synthesized at runtime (no asset licensing).
+
+**Changes**
+- New UI shell: home/game picker with animated cards and best scores, settings, high-score screen
+  (top 10 per game, kept on device), pause menu, results with "NEW BEST" ranks. Controller, mouse,
+  touch and hand-dwell selection.
+- Games: Pulse Blades (rhythm block cutting, hand colors and cut directions, generated music sets the
+  beat clock), Lantern Slash (ported), Keeper (goalkeeper), Pop Pads (reaction targets), Shape Shift
+  (pose-matching walls). Shared `MotionGame` loop: countdown, timer, combos, popups, trails, HUD.
+- New settings: Sound, Reset all scores (press twice).
+- Unit tests: synthesizer, combo multiplier, segment distance (plus existing tracker tests).
+
+**Build**: compiles and unit tests pass locally; CI result in the next entry.
+
+**Open issues**
+- Not run on a device yet: check DeX overlay (transparent SurfaceView over PreviewView), audio over HDMI,
+  and whether the camera now reports 60 fps (HUD shows "asked a-b").
+- Audio output latency over HDMI is not compensated in Pulse Blades; if cuts feel early or late, add an offset.
+- Game difficulty and hit windows untuned.
+

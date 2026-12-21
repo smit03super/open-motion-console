@@ -4,7 +4,7 @@ Repo: smit03super/open-motion-console (public, MIT, branch: main)
 
 ## Goal
 Open-source, subscription-free motion-game console for Android: a phone's camera tracks the
-player's body (MediaPipe Pose) and drives simple active games on a TV. Total hardware budget
+player's body (MoveNet on TensorFlow Lite) and drives simple active games on a TV. Total hardware budget
 under $50 USD. No accounts, no cloud, no subscriptions.
 
 ## System log (required)
@@ -12,16 +12,22 @@ under $50 USD. No accounts, no cloud, no subscriptions.
 dated entry (newest at the bottom) with: what changed, the build number and whether CI passed,
 device test results the user reported, decisions made, and open issues. Read it before starting.
 
-## Current state (milestone 1, done)
+## Current state (milestones 1-3 done)
 - Kotlin single-module app `dev.openmotion.console`, minSdk 26, compile/target 35,
   AGP 8.7.3, Kotlin 2.0.21, CameraX 1.4.1, TensorFlow Lite 2.16.1 (MoveNet).
-- Camera (CameraX RGBA 640x480) -> MoveNetTracker, run synchronously on the camera thread
+- Camera: CameraX Preview (up to 1080p, 16:9) shown by PreviewView (GPU composited, no CPU copy;
+  back camera mirrored with scaleX) + ImageAnalysis RGBA 640x360 16:9 for tracking.
+- Analysis -> MoveNetTracker, run synchronously on the camera thread
   (single-pose Lightning/Thunder with per-frame body re-crop; MultiPose model when players > 1;
   CPU x4 vs GPU chosen by a startup benchmark) -> One Euro smoothing + stable player slots ->
-  SurfaceView renderer (camera and game cover the screen; HUD: fps, prep ms, inference ms,
-  camera-to-pose ms). MoveNet's 17 keypoints are mapped into the 33-point layout.
-- Settings menu via touch or gamepad (Options/Start opens, Cross/A selects, Circle/B closes,
-  d-pad as keys or HAT axes).
+  transparent SurfaceView overlay (z-order on top) drawing skeleton, UI shell and games at display
+  rate. Hands are predicted 35 ms ahead and extrapolated per render frame.
+  MoveNet's 17 keypoints are mapped into the 33-point layout.
+- UI (`Shell`): game picker, settings, lasting scoreboard (`Scoreboard`, on-device top 10 per game),
+  pause and results. Controller: d-pad/stick move, Cross select, Circle back, Triangle scores,
+  Options menu/pause. Mouse/touch click. Raised hand held on a button for 1.2 s presses it.
+- Games (`games/`, shared loop `MotionGame`): Pulse Blades (rhythm block cutting, music clock),
+  Lantern Slash, Keeper, Pop Pads, Shape Shift. Sound and music are synthesized (`Audio`, `Synth`).
 - Crash report saved to disk and shown on next launch; "Share logs" from an in-memory ring buffer.
 - CI: `.github/workflows/build.yml` builds on every push to main, downloads
   the three MoveNet `.tflite` models into assets, signs with a dev key kept in the Actions cache,
@@ -53,11 +59,7 @@ device test results the user reported, decisions made, and open issues. Read it 
    toggle works without touch.
 
 ## Next milestones
-2. Slicing game (original): objects arc up, wrist trails slice them, combo scoring, hit
-   detection on wrist segments between frames, 60-90 s rounds, controller to start or restart.
-   Tune One Euro parameters for fast motion and measure end-to-end latency.
-3. Launcher plus more games: target smash, goalkeeper, rhythm hits, pose match. One shared
-   game loop and input layer (body + gamepad).
+2-3. Done (slicing game; launcher and five games). Tune difficulty from device play tests.
 4. Calibration (play-area and body-size check), difficulty levels, player count per device,
    optional home-screen/console mode, and a menu item that opens Android's uninstall prompt.
 5. Later: Wi-Fi game-state link to a TV-side renderer for devices without video out.

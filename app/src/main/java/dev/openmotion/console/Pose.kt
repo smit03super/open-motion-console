@@ -1,7 +1,10 @@
 package dev.openmotion.console
 
-/** Normalized (0..1) landmark in the mirrored/rotated camera frame. */
-data class Joint(val x: Float, val y: Float, val visibility: Float)
+/**
+ * Normalized (0..1) landmark in the mirrored, upright camera frame. [vx] and [vy] are the smoothed
+ * velocity in normalized units per second (0 when unsmoothed), used to extrapolate between frames.
+ */
+data class Joint(val x: Float, val y: Float, val visibility: Float, val vx: Float = 0f, val vy: Float = 0f)
 
 /** [slot] is a stable player index (0..3) kept across frames by [PlayerSmoother]. */
 class PlayerPose(val slot: Int, val joints: List<Joint>)
@@ -45,4 +48,17 @@ object PoseTopology {
         intArrayOf(27, 29), intArrayOf(28, 30), intArrayOf(29, 31), intArrayOf(30, 32),
         intArrayOf(27, 31), intArrayOf(28, 32),
     )
+}
+
+/** Maps normalized pose coordinates (0..1) into world units (screen height = 1): world = off + pose * scale. */
+class CameraMap(var offX: Float = 0f, var offY: Float = 0f, var scaleX: Float = 1f, var scaleY: Float = 1f) {
+    fun set(offX: Float, offY: Float, scaleX: Float, scaleY: Float) {
+        this.offX = offX
+        this.offY = offY
+        this.scaleX = scaleX
+        this.scaleY = scaleY
+    }
+
+    fun x(nx: Float) = offX + nx * scaleX
+    fun y(ny: Float) = offY + ny * scaleY
 }

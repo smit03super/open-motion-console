@@ -1,8 +1,9 @@
 package dev.openmotion.console
 
 /**
- * MediaPipe returns poses in arbitrary order. This keeps a stable slot per player
- * (nearest torso center to the previous frame) and applies One Euro smoothing per joint.
+ * Pose models return people in arbitrary order. This keeps a stable slot per player (nearest torso
+ * center to the previous frame) and applies One Euro smoothing per joint. Hands are also pushed
+ * forward along their velocity by [HAND_LEAD_S] to cancel part of the camera-to-screen latency.
  */
 class PlayerSmoother {
     private class Track(val slot: Int, var cx: Float, var cy: Float, var lastSeenNanos: Long) {
@@ -41,11 +42,23 @@ class PlayerSmoother {
 
             val result = if (smooth) {
                 joints.mapIndexed { i, j ->
-                    if (j.visibility <= 0f) j else Joint(
-                        track.fx[i].filter(j.x.toDouble(), nowNanos).toFloat(),
-                        track.fy[i].filter(j.y.toDouble(), nowNanos).toFloat(),
-                        j.visibility,
-                    )
+                    if (j.visibility <= 0f) {
+                        j
+                    } else {
+                        val x = track.fx[i].filter(j.x.toDouble(), nowNanos).toFloat()
+                        val y = track.fy[i].filter(j.y.toDouble(), nowNanos).toFloat()
+                        val vx = track.fx[i].velocity.toFloat()
+                        val vy = track.fy[i].velocity.toFloat()
+                        if (isHand(i)) {
+                            Joint(
+                                x + (vx * HAND_LEAD_S).coerceIn(-MAX_LEAD, MAX_LEAD),
+                                y + (vy * HAND_LEAD_S).coerceIn(-MAX_LEAD, MAX_LEAD),
+                                j.visibility, vx, vy,
+                            )
+                        } else {
+                            Joint(x, y, j.visibility, vx, vy)
+                        }
+                    }
                 }
             } else {
                 joints
@@ -77,10 +90,18 @@ class PlayerSmoother {
     }
 
     companion object {
-        /** Hands drive the game: follow fast swings with almost no lag; body joints stay calmer. */
-        private fun newFilter(joint: Int) = when (joint) {
-            15, 16, 17, 18, 19, 20, 21, 22 -> OneEuroFilter(minCutoff = 2.5, beta = 12.0)
-            else -> OneEuroFilter(minCutoff = 1.2, beta = 3.0)
+        /** Prediction for hands: roughly the camera-to-pose latency measured on the S8 (26 ms) plus filter lag. */
+        private const val HAND_LEAD_S = 0.035f
+        /** Never push a hand more than this (normalized units) from where it was seen. */
+        private const val MAX_LEAD = 0.06f
+
+        private fun isHand(joint: Int) = joint in 15..22
+
+        /** Hands drive the games: follow fast swings with almost no lag; body joints stay calmer. */
+        private fun newFilter(joint: Int) = if (isHand(joint)) {
+            OneEuroFilter(minCutoff = 2.5, beta = 12.0)
+        } else {
+            OneEuroFilter(minCutoff = 1.2, beta = 3.0)
         }
 
         private const val TRACK_TIMEOUT_NANOS = 1_000_000_000L

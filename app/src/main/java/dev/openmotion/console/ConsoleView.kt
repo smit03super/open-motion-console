@@ -1,69 +1,61 @@
 package dev.openmotion.console
 
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.RectF
+import android.graphics.PixelFormat
+import android.graphics.PorterDuff
 import android.os.Process
 import android.os.SystemClock
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 
-/** Full-screen renderer on its own thread, paced by vsync via lockHardwareCanvas. */
+/**
+ * Transparent overlay above the camera preview, drawn on its own thread at display rate.
+ * The camera image itself is composited by the GPU underneath (PreviewView), so this view only
+ * draws the skeleton, the UI shell and the games.
+ */
 class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
-    class MenuState(val title: String, val items: List<String>, val selected: Int)
-
     @Volatile var pose: PoseFrame? = null
-    @Volatile var cameraFrame: Bitmap? = null
-    @Volatile var showCamera = true
-    /** True when [cameraFrame] is not yet mirrored (front camera): drawn flipped. */
-    @Volatile var cameraMirrored = false
     @Volatile var showHud = true
+    @Volatile var showSkeleton = true
+    /** Analysis frame size, for mapping landmarks the same way the preview is cropped. */
+    @Volatile var imageWidth = 640
+    @Volatile var imageHeight = 360
     @Volatile var hudLines: List<String> = emptyList()
     @Volatile var statusMessage: String? = null
-    @Volatile var menu: MenuState? = null
-    @Volatile private var menuRects: List<RectF> = emptyList()
-    private var menuW = 0f
-    private var menuH = 0f
-    /** Time from landmarks being ready to the first frame that draws them (render thread writes). */
+    @Volatile var shell: Shell? = null
+
+    /** Time from landmarks being ready to the first frame that draws them. */
     @Volatile var poseToDrawMs = 0L
         private set
-    private var lastDrawnPose: PoseFrame? = null
-    private var hudCache: List<String>? = null
-    private var hudWidest = 0f
-    private var hudTextSize = 0f
 
     private val renderFps = RateCounter()
     @Volatile private var running = false
     private var renderThread: Thread? = null
 
-    private val cameraPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val dimPaint = Paint().apply { color = Color.argb(110, 0, 0, 0) }
+    private val art = Art()
+    private val map = CameraMap()
     private val bonePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
     }
     private val jointPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
-    private val panelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 10, 10, 30) }
-    private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(255, 250, 204, 21) }
-    private val dest = RectF()
-    private val screen = RectF()
-    private var cameraMap = SliceGame.CameraMap(0f, 0f, 1f, 1f)
-    val game = SliceGame()
-    private val gameRenderer = GameRenderer(PLAYER_COLORS)
+    private var lastDrawnPose: PoseFrame? = null
+    private var hudCache: List<String>? = null
+    private var hudWidest = 0f
+    private var hudSize = 0f
 
     init {
+        // Above the window so it covers the camera preview, with a transparent background.
+        setZOrderOnTop(true)
+        holder.setFormat(PixelFormat.TRANSLUCENT)
         holder.addCallback(this)
     }
 
     fun renderFps(): Float = renderFps.rate()
-
-    /** Index of the menu item at (x, y), or -1. */
-    fun menuHit(x: Float, y: Float): Int = menuRects.indexOfFirst { it.contains(x, y) }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         running = true
@@ -92,6 +84,8 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
             }
             try {
                 draw(canvas, canvas.width.toFloat(), canvas.height.toFloat())
+            } catch (t: Throwable) {
+                AppLog.e("Render failed", t)
             } finally {
                 holder.unlockCanvasAndPost(canvas)
             }
@@ -100,135 +94,76 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
     }
 
     private fun draw(c: Canvas, w: Float, h: Float) {
-        c.drawColor(Color.BLACK)
+        c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        art.setScreenHeight(h)
         val frame = pose
         if (frame != null && frame !== lastDrawnPose) {
             lastDrawnPose = frame
             poseToDrawMs = (SystemClock.elapsedRealtimeNanos() - frame.timestampNanos) / 1_000_000
         }
-        val bitmap = cameraFrame
-        val imgW = (frame?.imageWidth ?: bitmap?.width ?: 640).toFloat()
-        val imgH = (frame?.imageHeight ?: bitmap?.height ?: 480).toFloat()
 
-        // Cover the whole screen with the camera image (center crop) so DeX/TV shows no side bars.
-        // Pose coordinates and the game use the same mapping, so what you see is what you hit.
+        // Same center crop as PreviewView's FILL_CENTER: landmarks land on the person in the preview.
+        val imgW = (frame?.imageWidth ?: imageWidth).toFloat()
+        val imgH = (frame?.imageHeight ?: imageHeight).toFloat()
         val scale = maxOf(w / imgW, h / imgH)
         val dw = imgW * scale
         val dh = imgH * scale
-        dest.set((w - dw) / 2f, (h - dh) / 2f, (w + dw) / 2f, (h + dh) / 2f)
+        map.set((w - dw) / 2f / h, (h - dh) / 2f / h, dw / h, dh / h)
 
-        if (showCamera && bitmap != null) {
-            c.save()
-            if (cameraMirrored) c.scale(-1f, 1f, w / 2f, 0f)
-            c.drawBitmap(bitmap, null, dest, cameraPaint)
-            c.restore()
-            c.drawRect(0f, 0f, w, h, dimPaint)
-        }
+        // Soft darkening keeps game art readable over a busy room.
+        art.fill.color = Color.argb(70, 0, 0, 0)
+        c.drawRect(0f, 0f, w, h, art.fill)
 
-        val unit = h / 100f
-        frame?.players?.forEach { drawPlayer(c, it, unit) }
+        if (showSkeleton) frame?.players?.forEach { drawPlayer(c, it, h) }
 
-        synchronized(game) {
-            cameraMap.set(dest.left / h, dest.top / h, dest.width() / h, dest.height() / h)
-            game.update(SystemClock.elapsedRealtimeNanos(), frame, w / h, cameraMap)
-            screen.set(0f, 0f, w, h)
-            gameRenderer.draw(c, game, screen)
-        }
+        shell?.frame(c, art, w, h, frame, map)
 
-        textPaint.textSize = unit * 3.2f
-        if (showHud) drawHud(c, unit)
-
+        if (showHud) drawHud(c, h)
         val status = statusMessage
-            ?: if (frame != null && frame.players.isEmpty()) "Step back until your whole body is on screen" else null
-        if (status != null) drawCentered(c, status, w / 2f, h * 0.9f, unit)
-
-        val m = menu
-        if (m != null) drawMenu(c, m, w, h, unit) else if (menuRects.isNotEmpty()) menuRects = emptyList()
+            ?: if (frame != null && frame.players.isEmpty()) "Step into view: whole body on screen" else null
+        if (status != null) {
+            val size = art.u(3.2f)
+            val tw = art.measure(status, size)
+            art.panel(c, w / 2f - tw / 2f - art.u(2f), h * 0.86f - size - art.u(1f), w / 2f + tw / 2f + art.u(2f), h * 0.86f + art.u(1.5f))
+            art.center(c, status, w / 2f, h * 0.86f, size)
+        }
     }
 
-    private fun drawPlayer(c: Canvas, p: PlayerPose, unit: Float) {
-        val color = PLAYER_COLORS[p.slot % PLAYER_COLORS.size]
+    private fun drawPlayer(c: Canvas, p: PlayerPose, h: Float) {
+        val color = Art.withAlpha(Art.playerColor(p.slot), 150)
         bonePaint.color = color
-        bonePaint.strokeWidth = unit * 1.1f
+        bonePaint.strokeWidth = art.u(0.7f)
         jointPaint.color = color
         val j = p.joints
         for (conn in PoseTopology.CONNECTIONS) {
             val a = j[conn[0]]
             val b = j[conn[1]]
             if (a.visibility < MIN_VISIBILITY || b.visibility < MIN_VISIBILITY) continue
-            c.drawLine(mapX(a.x), mapY(a.y), mapX(b.x), mapY(b.y), bonePaint)
+            c.drawLine(map.x(a.x) * h, map.y(a.y) * h, map.x(b.x) * h, map.y(b.y) * h, bonePaint)
         }
-        for ((i, joint) in j.withIndex()) {
-            if (joint.visibility < MIN_VISIBILITY) continue
-            val r = if (i == PoseTopology.LEFT_WRIST || i == PoseTopology.RIGHT_WRIST) unit * 2.4f else unit * 0.9f
-            c.drawCircle(mapX(joint.x), mapY(joint.y), r, jointPaint)
-        }
+        val head = j[0]
+        if (head.visibility >= MIN_VISIBILITY) c.drawCircle(map.x(head.x) * h, map.y(head.y) * h, art.u(1.2f), jointPaint)
     }
 
-    private fun drawHud(c: Canvas, unit: Float) {
+    /** Compact stats in the bottom-left corner; measured only when the lines change. */
+    private fun drawHud(c: Canvas, h: Float) {
         val lines = hudLines
         if (lines.isEmpty()) return
-        // Lines are rebuilt by the activity a few times a second; measure only when they change.
-        if (lines !== hudCache || textPaint.textSize != hudTextSize) {
+        val size = art.u(2.2f)
+        if (lines !== hudCache || size != hudSize) {
             hudCache = lines
-            hudTextSize = textPaint.textSize
-            hudWidest = lines.maxOf { textPaint.measureText(it) }
+            hudSize = size
+            hudWidest = lines.maxOf { art.measure(it, size, bold = false) }
         }
-        val lineH = textPaint.textSize * 1.35f
-        c.drawRoundRect(unit, unit, unit * 3 + hudWidest, unit * 2 + lineH * lines.size, unit, unit, panelPaint)
+        val lineH = size * 1.3f
+        val top = h - art.u(1f) - lineH * lines.size - art.u(1f)
+        art.panel(c, art.u(1f), top, art.u(3f) + hudWidest, h - art.u(1f), Color.argb(170, 0, 0, 0), art.u(1f))
         lines.forEachIndexed { i, line ->
-            c.drawText(line, unit * 2, unit + lineH * (i + 1), textPaint)
+            art.left(c, line, art.u(2f), top + art.u(0.5f) + lineH * (i + 1) - size * 0.25f, size, Color.WHITE, bold = false)
         }
     }
-
-    private fun drawCentered(c: Canvas, text: String, cx: Float, cy: Float, unit: Float) {
-        val tw = textPaint.measureText(text)
-        c.drawRoundRect(cx - tw / 2 - unit * 2, cy - textPaint.textSize - unit, cx + tw / 2 + unit * 2, cy + unit * 1.5f, unit, unit, panelPaint)
-        c.drawText(text, cx - tw / 2, cy, textPaint)
-    }
-
-    private fun drawMenu(c: Canvas, m: MenuState, w: Float, h: Float, unit: Float) {
-        textPaint.textSize = unit * 4.2f
-        val rowH = unit * 7f
-        val panelW = w * 0.42f
-        val panelH = rowH * (m.items.size + 1) + unit * 2
-        val left = (w - panelW) / 2f
-        val top = (h - panelH) / 2f
-        c.drawRoundRect(left, top, left + panelW, top + panelH, unit * 2, unit * 2, panelPaint)
-        c.drawText(m.title, left + unit * 3, top + rowH * 0.7f, textPaint)
-
-        // Row rectangles only change with the item count or screen size.
-        if (menuRects.size != m.items.size || menuW != w || menuH != h) {
-            menuRects = List(m.items.size) { i ->
-                val rowTop = top + rowH * (i + 1)
-                RectF(left + unit, rowTop, left + panelW - unit, rowTop + rowH - unit)
-            }
-            menuW = w
-            menuH = h
-        }
-        val rects = menuRects
-        m.items.forEachIndexed { i, item ->
-            val rect = rects[i]
-            if (i == m.selected) {
-                c.drawRoundRect(rect, unit, unit, highlightPaint)
-                textPaint.color = Color.BLACK
-            }
-            c.drawText(item, rect.left + unit * 2, rect.centerY() + textPaint.textSize * 0.35f, textPaint)
-            textPaint.color = Color.WHITE
-        }
-        textPaint.textSize = unit * 3.2f
-    }
-
-    private fun mapX(x: Float) = dest.left + x * dest.width()
-    private fun mapY(y: Float) = dest.top + y * dest.height()
 
     companion object {
         private const val MIN_VISIBILITY = 0.3f
-        val PLAYER_COLORS = intArrayOf(
-            Color.rgb(250, 204, 21),  // yellow
-            Color.rgb(56, 189, 248),  // sky
-            Color.rgb(244, 114, 182), // pink
-            Color.rgb(74, 222, 128),  // green
-        )
     }
 }
