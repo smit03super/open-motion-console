@@ -16,6 +16,8 @@ class PoseFrame(
     val latencyMs: Long,
     /** SystemClock.elapsedRealtimeNanos() when the landmarks became ready. */
     val timestampNanos: Long,
+    /** Time spent cropping and resizing the camera frame for the model. */
+    val prepMs: Long = 0,
 )
 
 /** MediaPipe Pose Landmarker 33-point topology. */

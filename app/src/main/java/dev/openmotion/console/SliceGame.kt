@@ -338,7 +338,7 @@ class SliceGame(private val rng: Random = Random.Default) {
         private const val THUNDER_BASE = 0.07f
         private const val THUNDER_RAMP = 0.10f
         private const val COMBO_WINDOW_NANOS = 1_500_000_000L
-        private const val MIN_VISIBILITY = 0.5f
+        private const val MIN_VISIBILITY = 0.3f
         /** Slower wrist motion than this (world heights per second) is not a swipe. */
         private const val MIN_SWIPE_SPEED = 1.2f
         private const val MIN_SEG_DT = 0.001f

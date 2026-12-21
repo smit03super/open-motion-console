@@ -14,20 +14,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Lets source be added from a phone/tablet: upload open-motion-console.zip to the repo root,
-      # and this step unpacks it, commits the files, and deletes the zip.
-      - name: Unpack uploaded source zip
-        run: |
-          if [ -f open-motion-console.zip ]; then
-            unzip -o -q open-motion-console.zip -x '.github/*'
-            git rm -q open-motion-console.zip
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add -A
-            git commit -q -m "Unpack uploaded source zip"
-            git push
-          fi
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -37,11 +23,24 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Download pose model
+      - name: Cache pose models
+        id: models
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/assets
+          key: omc-models-movenet-v1
+
+      - name: Download pose models
+        if: steps.models.outputs.cache-hit != 'true'
         run: |
           mkdir -p app/src/main/assets
-          curl -fsSL -o app/src/main/assets/pose_landmarker_lite.task \
-            https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task
+          base=https://tfhub.dev/google/lite-model/movenet
+          q="?lite-format=tflite"
+          curl -fsSL -o app/src/main/assets/movenet_lightning.tflite "$base/singlepose/lightning/tflite/float16/4$q"
+          curl -fsSL -o app/src/main/assets/movenet_thunder.tflite "$base/singlepose/thunder/tflite/float16/4$q"
+          curl -fsSL -o app/src/main/assets/movenet_multipose.tflite "$base/multipose/lightning/tflite/float16/1$q"
+          ls -l app/src/main/assets
+          test "$(stat -c%s app/src/main/assets/movenet_lightning.tflite)" -gt 1000000
 
       # Dev-only signing key kept in the Actions cache so builds can update each other.
       # If the cache is evicted (7 days unused), a new key is made and the app must be reinstalled once.

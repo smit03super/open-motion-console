@@ -100,3 +100,30 @@ Each session appends: what changed, build number and CI result, device results, 
   report its size and I will add a maximize path.
 - Multi-pose (Players > 1) disables MediaPipe's fast tracker path; keep Players at 1 on the S8 if fps is low.
 
+---
+
+## 2026-12-21: Tracking engine rewrite (MediaPipe -> MoveNet on TFLite)
+
+**Why**: device performance from build 4 was not acceptable. MediaPipe's two-stage BlazePose pipeline,
+Bitmap input and async hand-off cost too much on the S8's Snapdragon 835.
+
+**Changes**
+- Removed MediaPipe. `MoveNetTracker`: TFLite interpreter run synchronously on the camera analysis
+  thread. Single-pose Lightning (192 px) or Thunder (256 px), re-cropped around the body every frame
+  (`MoveNetCrop`, reference algorithm); MultiPose (192x256) when Players > 1.
+- `FrameSampler`: bilinear crop-and-resize straight from the camera's RGBA buffer into the model input;
+  no per-frame Bitmap, no extra copies. Display bitmap copied only when the camera feed is shown.
+- Processor Auto benchmarks CPU (4 threads, XNNPACK) vs GPU delegate once per model and keeps the faster.
+- Camera-to-pose latency now uses the sensor timestamp when its clock is realtime.
+- Menu rebuilt as a data-driven list; new "Model: Fast/Accurate" and "Processor: Auto/Cpu/Gpu".
+- APK limited to arm64-v8a and armeabi-v7a; MediaPipe removed (APK much smaller, faster install).
+- Unit tests for crop logic and the sampler (`./gradlew :app:testDebugUnitTest`).
+
+**Build**: compiles and unit tests pass locally; CI result recorded in the next entry.
+
+**Open issues**
+- Nothing measured on the S8 yet. Need HUD: Camera fps, Tracking fps, Prep ms, Inference ms,
+  Camera-to-pose ms, and which processor Auto picked (also in Share logs).
+- Accuracy of wrist keypoints (MoveNet scores) vs thresholds (0.3) untested; tune after device report.
+- Multiple players are not tested at all.
+

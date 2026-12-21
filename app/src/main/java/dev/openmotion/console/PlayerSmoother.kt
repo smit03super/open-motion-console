@@ -35,7 +35,7 @@ class PlayerSmoother {
 
             val result = if (smooth) {
                 joints.mapIndexed { i, j ->
-                    Joint(
+                    if (j.visibility <= 0f) j else Joint(
                         track.fx[i].filter(j.x.toDouble(), nowNanos).toFloat(),
                         track.fy[i].filter(j.y.toDouble(), nowNanos).toFloat(),
                         j.visibility,
