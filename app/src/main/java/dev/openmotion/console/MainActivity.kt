@@ -25,8 +25,9 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
- * Milestone 1: camera -> pose tracking -> skeleton overlay, with a performance HUD
- * and a settings menu driven by touch or a gamepad (PS controller: Options opens, Cross selects).
+ * Camera -> pose tracking -> skeleton overlay and the Lantern Slash game, with a performance HUD
+ * and a settings menu driven by touch, mouse or a gamepad (PS controller: Options opens the menu,
+ * Cross starts the game or selects).
  */
 class MainActivity : ComponentActivity() {
 
@@ -153,7 +154,7 @@ class MainActivity : ComponentActivity() {
             if (f != null) "Inference ${f.inferenceMs} ms | Camera-to-pose ${f.latencyMs} ms" else "Inference -",
             "Players ${f?.players?.size ?: 0}/${settings.players} | ${t?.delegateName ?: "-"} | Smoothing ${onOff(settings.smoothing)}",
             cam?.toString() ?: "Camera -",
-            "Menu: tap screen, or Options / Cross on controller",
+            "Start: Cross / click | Menu: Options / Start button",
         )
     }
 
@@ -166,18 +167,31 @@ class MainActivity : ComponentActivity() {
         "Smoothing: ${onOff(settings.smoothing)}",
         "Processor: ${if (settings.useGpu) "GPU" else "CPU"}",
         "Stats overlay: ${onOff(settings.showHud)}",
+        "Round length: ${settings.roundSeconds} s",
+        "Start / restart game",
         "Share logs",
         "Close menu",
     )
 
     private fun openMenu() {
         menuOpen = true
+        view.game.setPaused(true)
         refreshMenu()
     }
 
     private fun closeMenu() {
         menuOpen = false
         view.menu = null
+        view.game.setPaused(false)
+    }
+
+    private fun startGame() = view.game.start(settings.roundSeconds)
+
+    /** Starts a round unless one is running. Returns false if a round is in progress. */
+    private fun startGameIfIdle(): Boolean {
+        if (view.game.phase == SliceGame.Phase.PLAYING) return false
+        startGame()
+        return true
     }
 
     private fun refreshMenu() {
@@ -216,8 +230,17 @@ class MainActivity : ComponentActivity() {
                 settings.showHud = !settings.showHud
                 view.showHud = settings.showHud
             }
-            6 -> shareText("Open Motion logs", DeviceInfo.summary(this) + "\n\n" + AppLog.dump())
-            7 -> closeMenu()
+            6 -> {
+                val choices = Settings.ROUND_CHOICES
+                settings.roundSeconds = choices[(choices.indexOf(settings.roundSeconds) + direction).mod(choices.size)]
+            }
+            7 -> {
+                closeMenu()
+                startGame()
+                return
+            }
+            8 -> shareText("Open Motion logs", DeviceInfo.summary(this) + "\n\n" + AppLog.dump())
+            9 -> closeMenu()
         }
         refreshMenu()
     }
@@ -234,7 +257,7 @@ class MainActivity : ComponentActivity() {
         }
         if (!menuOpen) {
             if (isConfirm(keyCode)) {
-                openMenu()
+                startGameIfIdle()
                 return true
             }
             return super.onKeyDown(keyCode, event)
@@ -242,8 +265,8 @@ class MainActivity : ComponentActivity() {
         when {
             keyCode == KeyEvent.KEYCODE_DPAD_UP -> moveSelection(-1)
             keyCode == KeyEvent.KEYCODE_DPAD_DOWN -> moveSelection(1)
-            keyCode == KeyEvent.KEYCODE_DPAD_LEFT && menuIndex == 1 -> activate(1, -1)
-            keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && menuIndex == 1 -> activate(1, 1)
+            keyCode == KeyEvent.KEYCODE_DPAD_LEFT && menuIndex in CYCLE_ITEMS -> activate(menuIndex, -1)
+            keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && menuIndex in CYCLE_ITEMS -> activate(menuIndex, 1)
             isConfirm(keyCode) -> activate(menuIndex)
             keyCode == KeyEvent.KEYCODE_BUTTON_B || keyCode == KeyEvent.KEYCODE_BACK -> closeMenu()
             else -> return super.onKeyDown(keyCode, event)
@@ -262,8 +285,8 @@ class MainActivity : ComponentActivity() {
             if (menuOpen) {
                 if (hy < -0.5f && lastHatY >= -0.5f) moveSelection(-1)
                 if (hy > 0.5f && lastHatY <= 0.5f) moveSelection(1)
-                if (menuIndex == 1 && hx < -0.5f && lastHatX >= -0.5f) activate(1, -1)
-                if (menuIndex == 1 && hx > 0.5f && lastHatX <= 0.5f) activate(1, 1)
+                if (menuIndex in CYCLE_ITEMS && hx < -0.5f && lastHatX >= -0.5f) activate(menuIndex, -1)
+                if (menuIndex in CYCLE_ITEMS && hx > 0.5f && lastHatX <= 0.5f) activate(menuIndex, 1)
             }
             lastHatX = hx
             lastHatY = hy
@@ -275,7 +298,7 @@ class MainActivity : ComponentActivity() {
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_UP) {
             if (!menuOpen) {
-                openMenu()
+                if (!startGameIfIdle()) openMenu()
             } else {
                 val hit = view.menuHit(event.x, event.y)
                 if (hit >= 0) {
@@ -322,4 +345,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun onOff(b: Boolean) = if (b) "On" else "Off"
+
+    private companion object {
+        /** Menu rows that cycle through values with d-pad left/right. */
+        val CYCLE_ITEMS = setOf(1, 6)
+    }
 }

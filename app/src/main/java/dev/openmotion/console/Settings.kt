@@ -33,7 +33,14 @@ class Settings(context: Context) {
         get() = prefs.getBoolean(KEY_HUD, true)
         set(value) = prefs.edit().putBoolean(KEY_HUD, value).apply()
 
+    var roundSeconds: Int
+        get() = prefs.getInt(KEY_ROUND, SliceGame.DEFAULT_ROUND_SECONDS).takeIf { it in ROUND_CHOICES }
+            ?: SliceGame.DEFAULT_ROUND_SECONDS
+        set(value) = prefs.edit().putInt(KEY_ROUND, value).apply()
+
     companion object {
+        val ROUND_CHOICES = listOf(60, 75, 90)
+        private const val KEY_ROUND = "round_seconds"
         const val MAX_PLAYERS = 4
         private const val KEY_FACING = "facing"
         private const val KEY_PLAYERS = "players"
