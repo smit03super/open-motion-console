@@ -64,8 +64,12 @@ class PlayerSmoother(slots: Int) {
             axis(j[PoseTopology.LEFT_HIP]) + axis(j[PoseTopology.RIGHT_HIP])) / 4f
 
     companion object {
-        /** Longest latency prediction may cancel; beyond this, guessing hurts more than lag. */
-        const val MAX_LEAD_S = 0.045f
+        /**
+         * Longest latency prediction may cancel. Kept short: the camera picture on screen is itself
+         * delayed, so pushing hands further ahead makes them run in front of the player's real hands
+         * and overshoot when a swing stops.
+         */
+        const val MAX_LEAD_S = 0.03f
         /** Never push a hand more than this (normalized units) from where it was seen. */
         private const val MAX_LEAD = 0.08f
         private const val MIN_TRUST = 0.15f

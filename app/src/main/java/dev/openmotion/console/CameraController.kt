@@ -20,6 +20,8 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.ViewPort
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -35,8 +37,10 @@ import kotlin.math.atan
  * - Preview (720p, 16:9) straight to the screen through the GPU compositor: no CPU copies. 720p rather
  *   than 1080p leaves more GPU and memory bandwidth for pose tracking, which shares that GPU.
  * - Analysis (640x360 RGBA, 16:9, latest frame only) for pose tracking on a dedicated thread.
- * Both are 16:9 so they show the same field of view; the overlay maps landmarks with a center crop
- * that matches PreviewView's FILL_CENTER.
+ * Both are bound with the preview's [ViewPort], so the camera crops them to exactly the area the
+ * screen shows; each analysis frame says which part that is ([CameraFrame.visible]) and landmarks are
+ * mapped to it. Without a viewport (no preview shown, or binding refused) both are 16:9 and the
+ * overlay falls back to a center crop matching PreviewView's FILL_CENTER.
  */
 class CameraController(
     private val activity: ComponentActivity,
@@ -47,7 +51,13 @@ class CameraController(
      * One analysis frame. [mirror] is always true: the player faces the screen like a mirror, for the
      * front AND the back camera. Pixels are NOT flipped, so landmark x must be.
      */
-    class CameraFrame(val rgba: RgbaFrame, val captureNanos: Long, val mirror: Boolean)
+    class CameraFrame(
+        val rgba: RgbaFrame,
+        val captureNanos: Long,
+        val mirror: Boolean,
+        /** The part of [rgba] the screen shows, image-normalized. */
+        val visible: CropRegion = MoveNetTracker.FULL_VIEW,
+    )
 
     data class CameraDesc(val id: String, val facing: CameraFacing, val horizontalFovDeg: Float) {
         override fun toString(): String = String.format(
@@ -75,6 +85,7 @@ class CameraController(
     fun start(
         requested: CameraFacing,
         preview: Preview.SurfaceProvider?,
+        viewPort: () -> ViewPort?,
         onBound: (CameraDesc) -> Unit,
         onError: (Throwable) -> Unit,
     ) {
@@ -82,11 +93,12 @@ class CameraController(
         future.addListener({
             try {
                 val provider = future.get()
+                val port = if (preview != null) viewPort() else null
                 val desc = try {
-                    bind(provider, requested, preview, highFps = true)
+                    bind(provider, requested, preview, port, highFps = true)
                 } catch (t: Throwable) {
-                    AppLog.w("Camera bind with high frame rate failed; retrying at default rate", t)
-                    bind(provider, requested, preview, highFps = false)
+                    AppLog.w("Camera bind with high frame rate and viewport failed; retrying plainly", t)
+                    bind(provider, requested, preview, null, highFps = false)
                 }
                 onBound(desc)
             } catch (t: Throwable) {
@@ -101,6 +113,7 @@ class CameraController(
         provider: ProcessCameraProvider,
         requested: CameraFacing,
         previewSurface: Preview.SurfaceProvider?,
+        viewPort: ViewPort?,
         highFps: Boolean,
     ): CameraDesc {
         provider.unbindAll()
@@ -136,13 +149,19 @@ class CameraController(
 
         if (previewSurface != null) {
             val preview = previewBuilder.build().also { it.setSurfaceProvider(previewSurface) }
-            provider.bindToLifecycle(activity, selector, preview, analysis)
+            if (viewPort != null) {
+                // Same crop for both streams: what the tracker sees is exactly what the screen shows.
+                val group = UseCaseGroup.Builder().setViewPort(viewPort).addUseCase(preview).addUseCase(analysis).build()
+                provider.bindToLifecycle(activity, selector, group)
+            } else {
+                provider.bindToLifecycle(activity, selector, preview, analysis)
+            }
         } else {
             provider.bindToLifecycle(activity, selector, analysis)
         }
         fpsRange = range
         active = chosen
-        AppLog.i("Using $chosen, fps range ${range ?: "default"}")
+        AppLog.i("Using $chosen, fps range ${range ?: "default"}, viewport ${if (viewPort != null) "shared" else "none"}")
         return chosen
     }
 
@@ -188,7 +207,15 @@ class CameraController(
         try {
             val rotation = proxy.imageInfo.rotationDegrees
             val plane = proxy.planes[0]
+            var visible = MoveNetTracker.FULL_VIEW
             val rgba = if (rotation == 0 && plane.pixelStride == 4) {
+                val crop = proxy.cropRect
+                if (crop.width() > 0 && crop.height() > 0 && (crop.width() < proxy.width || crop.height() < proxy.height)) {
+                    visible = CropRegion(
+                        crop.top.toFloat() / proxy.height, crop.left.toFloat() / proxy.width,
+                        crop.height().toFloat() / proxy.height, crop.width().toFloat() / proxy.width,
+                    )
+                }
                 RgbaFrame(plane.buffer, proxy.width, proxy.height, plane.rowStride)
             } else {
                 // Rare path (rotated sensor): rotate once, then hand over tightly packed pixels.
@@ -199,7 +226,7 @@ class CameraController(
                 upright.copyPixelsToBuffer(packed)
                 RgbaFrame(packed, upright.width, upright.height, upright.width * 4)
             }
-            onFrame(CameraFrame(rgba, captureNanos, mirror = true))
+            onFrame(CameraFrame(rgba, captureNanos, mirror = true, visible = visible))
         } catch (t: Throwable) {
             AppLog.e("Frame processing failed", t)
         } finally {

@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Process
 import android.os.SystemClock
 import androidx.core.content.pm.PackageInfoCompat
+import org.tensorflow.lite.DataType
 import org.tensorflow.lite.Interpreter
 import org.tensorflow.lite.gpu.GpuDelegate
 import org.tensorflow.lite.gpu.GpuDelegateFactory
@@ -17,9 +18,14 @@ import java.util.concurrent.Future
 
 enum class Processor { AUTO, CPU, GPU }
 
-enum class PoseModel(val asset: String, val inW: Int, val inH: Int, val label: String) {
-    LIGHTNING("movenet_lightning.tflite", 192, 192, "MoveNet Lightning"),
-    THUNDER("movenet_thunder.tflite", 256, 256, "MoveNet Thunder"),
+/**
+ * [asset] is the float16 model, used on the GPU. [cpuAsset] is the int8 build of the same network:
+ * on phone CPUs it runs roughly twice as fast for a small accuracy cost, which is what the second
+ * player's engine needs. If the int8 file is missing or will not load, the CPU uses [asset] too.
+ */
+enum class PoseModel(val asset: String, val cpuAsset: String, val inW: Int, val inH: Int, val label: String) {
+    LIGHTNING("movenet_lightning.tflite", "movenet_lightning_int8.tflite", 192, 192, "MoveNet Lightning"),
+    THUNDER("movenet_thunder.tflite", "movenet_thunder_int8.tflite", 256, 256, "MoveNet Thunder"),
 }
 
 /** [generation] changes on every rebuild request, so an identical config still gets a fresh tracker. */
@@ -48,10 +54,9 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
     private val pixels = PixelFrame()
     private val subjects = Array(MAX_PLAYERS) { Subject(it) }
     private val smoother = PlayerSmoother(MAX_PLAYERS)
-    private val modelBuffer: ByteBuffer by lazy {
-        val bytes = context.assets.open(model.asset).use { it.readBytes() }
-        ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder()).put(bytes)
-    }
+    private val modelBuffers = HashMap<String, ByteBuffer>()
+    /** Cleared when the int8 model proves unusable on this device, so the CPU falls back to float16. */
+    @Volatile private var int8Usable = true
     /** Whose keypoints this frame updated, and what to repeat for the other one. */
     private val fresh = BooleanArray(MAX_PLAYERS)
     private val lastPoses = arrayOfNulls<PlayerPose>(MAX_PLAYERS)
@@ -70,8 +75,12 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
     @Volatile var processorLabel = "-"
         private set
 
-    /** Runs one frame and returns the tracked players. Throws if the model cannot be loaded or run. */
-    fun process(frame: RgbaFrame, captureNanos: Long, mirror: Boolean): PoseFrame {
+    /**
+     * Runs one frame and returns the tracked players. Throws if the model cannot be loaded or run.
+     * [visible] is the part of the frame the screen shows (the camera's viewport crop); landmarks are
+     * returned normalized to it, so they line up with the preview.
+     */
+    fun process(frame: RgbaFrame, captureNanos: Long, mirror: Boolean, visible: CropRegion = FULL_VIEW): PoseFrame {
         check(!closed) { "tracker closed" }
         val engine = primary ?: createPrimary().also { primary = it }
         if (pixels.load(frame)) subjects.forEach { it.lose() }
@@ -92,15 +101,15 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
                 out.add(PlayerPose(i, old.joints, fresh = false))
                 continue
             }
-            val joints = MoveNetKeypoints.toJoints(s.kp, 0, mirror)
+            val joints = MoveNetKeypoints.toJoints(s.kp, 0, mirror, visible)
             val p = if (config.smoothing) smoother.update(i, joints, captureNanos, now) else PlayerPose(i, joints)
             lastPoses[i] = p
             out.add(p)
         }
         return PoseFrame(
             players = out,
-            imageWidth = frame.width,
-            imageHeight = frame.height,
+            imageWidth = (frame.width * visible.width).toInt().coerceAtLeast(1),
+            imageHeight = (frame.height * visible.height).toInt().coerceAtLeast(1),
             inferenceMs = (now - started) / 1_000_000,
             latencyMs = (now - captureNanos) / 1_000_000,
             timestampNanos = now,
@@ -126,6 +135,10 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
         val b = subjects[1]
         val regionA = a.crop ?: SubjectTracking.searchRegion(a, b, pixels.width, pixels.height)
         val regionB = b.crop ?: SubjectTracking.searchRegion(b, a, pixels.width, pixels.height)
+        // Each pass sees a grey patch where the other player's torso was, so it cannot latch onto them.
+        // Worked out before either pass starts: the passes may run at the same time and rewrite kp.
+        val hideFromA = SubjectTracking.torsoMask(b, a)
+        val hideFromB = SubjectTracking.torsoMask(a, b)
         val pair = dual ?: DualEngine(engine).also { dual = it }
         if (pair.poll()) pace.reset()
         val started = SystemClock.elapsedRealtimeNanos()
@@ -133,18 +146,20 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
         if (sharing) {
             turn = 1 - turn
             val s = subjects[turn]
-            engine.run(pixels, if (turn == 0) regionA else regionB, s.kp)
+            engine.run(pixels, if (turn == 0) regionA else regionB, s.kp, if (turn == 0) hideFromA else hideFromB)
             s.accept(pixels.width, pixels.height)
             fresh[1 - turn] = false
             processorLabel = "$primaryLabel, taking turns"
         } else {
-            pair.run(regionA, a.kp, regionB, b.kp)
+            pair.run(regionA, a.kp, hideFromA, regionB, b.kp, hideFromB)
             a.accept(pixels.width, pixels.height)
             b.accept(pixels.width, pixels.height)
             processorLabel = pair.label
         }
         pace.report((SystemClock.elapsedRealtimeNanos() - started) / 1e6, pair.parallel)
         SubjectTracking.resolveDuplicate(a, b)
+        // An arm both passes claim, or one out of a person's reach, belongs to the other player.
+        SubjectTracking.resolveLimbs(a, b, pixels.width, pixels.height)
         // Traded places: both slots changed, whoever's turn it was.
         if (SubjectTracking.seatNewcomer(a, b)) fresh.fill(true)
     }
@@ -180,13 +195,16 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
             return true
         }
 
-        fun run(regionA: CropRegion, kpA: FloatArray, regionB: CropRegion, kpB: FloatArray) {
+        fun run(
+            regionA: CropRegion, kpA: FloatArray, maskA: CropRegion?,
+            regionB: CropRegion, kpB: FloatArray, maskB: CropRegion?,
+        ) {
             val other = second
             if (other == null) {
-                first.run(pixels, regionA, kpA)
-                first.run(pixels, regionB, kpB)
+                first.run(pixels, regionA, kpA, maskA)
+                first.run(pixels, regionB, kpB, maskB)
             } else {
-                parallel(other, { first.run(pixels, regionA, kpA) }, { other.run(pixels, regionB, kpB) })
+                parallel(other, { first.run(pixels, regionA, kpA, maskA) }, { other.run(pixels, regionB, kpB, maskB) })
             }
         }
 
@@ -204,7 +222,7 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
             }
             if (wins) {
                 second = engine
-                label = "$primaryLabel + CPU x$SECOND_THREADS"
+                label = "$primaryLabel + ${engine.kind} x$SECOND_THREADS"
             } else {
                 worker.execute { engine.close() }
             }
@@ -257,8 +275,9 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
                 return gpu
             }
         }
-        primaryLabel = "CPU x${tuning.cpuThreads}$auto"
-        return build(gpu = false, threads = tuning.cpuThreads)
+        val cpu = build(gpu = false, threads = tuning.cpuThreads)
+        primaryLabel = "${cpu.kind} x${tuning.cpuThreads}$auto"
+        return cpu
     }
 
     /** Times CPU at each thread count and the GPU once, on a blank frame. Runs once per model and app version. */
@@ -268,7 +287,7 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
         val report = StringBuilder("Tuning ${model.label}:")
         for (t in THREAD_CHOICES) {
             val ms = build(gpu = false, threads = t).use { e -> median { e.invokeBlank() } }
-            report.append(" CPU x$t %.1f ms".format(ms))
+            report.append(" CPU${if (int8Usable) " int8" else ""} x$t %.1f ms".format(ms))
             if (ms < bestCpu) {
                 bestCpu = ms
                 bestThreads = t
@@ -283,18 +302,50 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
         return TrackerTuning(bestThreads, gpuWins)
     }
 
+    /**
+     * GPU engines run the float16 model. CPU engines run the int8 one when it loads and gives sane
+     * output on a blank frame; otherwise (missing file, unsupported ops) float16 for good.
+     */
     private fun build(gpu: Boolean, threads: Int): Engine {
+        if (!gpu && int8Usable) {
+            var engine: Engine? = null
+            try {
+                engine = buildFrom(model.cpuAsset, gpu = false, threads = threads, kind = "CPU int8")
+                check(engine.selfTest()) { "int8 model gave invalid output" }
+                return engine
+            } catch (t: Throwable) {
+                engine?.close()
+                AppLog.w("int8 ${model.label} unavailable; CPU uses float16", t)
+                int8Usable = false
+            }
+        }
+        return buildFrom(model.asset, gpu, threads, if (gpu) "GPU" else "CPU")
+    }
+
+    private fun buildFrom(asset: String, gpu: Boolean, threads: Int, kind: String): Engine {
+        val buffer = synchronized(modelBuffers) {
+            modelBuffers.getOrPut(asset) {
+                val bytes = context.assets.open(asset).use { it.readBytes() }
+                ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder()).put(bytes)
+            }
+        }
         val options = Interpreter.Options()
         val delegate = if (gpu) GpuDelegate(gpuOptions()) else null
         if (delegate != null) options.addDelegate(delegate) else options.setNumThreads(threads)
         val interpreter = try {
-            Interpreter(modelBuffer.duplicate().order(ByteOrder.nativeOrder()).apply { rewind() }, options)
+            Interpreter(buffer.duplicate().order(ByteOrder.nativeOrder()).apply { rewind() }, options)
                 .also { it.allocateTensors() }
         } catch (t: Throwable) {
             delegate?.close()
             throw t
         }
-        return Engine(interpreter, delegate, model)
+        return try {
+            Engine(interpreter, delegate, model, kind)
+        } catch (t: Throwable) {
+            interpreter.close()
+            delegate?.close()
+            throw t
+        }
     }
 
     /** Tuned for the same model run every frame; compiled GPU programs are kept on disk for fast starts. */
@@ -326,6 +377,8 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
 
     companion object {
         const val MAX_PLAYERS = 2
+        /** The whole analysis frame is on screen. */
+        val FULL_VIEW = CropRegion(0f, 0f, 1f, 1f)
         private val THREAD_CHOICES = intArrayOf(2, 3, 4)
         /** Leaves two of the fast cores for the first engine's driver, the camera and drawing. */
         private const val SECOND_THREADS = 2
@@ -419,22 +472,42 @@ private class PixelFrame {
     }
 }
 
-/** An interpreter with its own buffers and the GPU delegate it owns, if any. One thread at a time. */
+/**
+ * An interpreter with its own buffers and the GPU delegate it owns, if any. One thread at a time.
+ * Accepts the model's input and output in uint8, int8 or float32, so float16 and int8 builds of
+ * MoveNet both work. [kind] names it for the HUD, e.g. "CPU int8".
+ */
 private class Engine(
     private val interpreter: Interpreter,
     private val delegate: GpuDelegate?,
     private val model: PoseModel,
+    val kind: String,
 ) : Closeable {
     private val rgb = ByteArray(model.inW * model.inH * 3)
-    private val input = ByteBuffer.allocateDirect(rgb.size).order(ByteOrder.nativeOrder())
+    private val inType = interpreter.getInputTensor(0).dataType()
+    private val outTensor = interpreter.getOutputTensor(0)
+    private val outType = outTensor.dataType()
+    private val outScale = outTensor.quantizationParams().scale
+    private val outZero = outTensor.quantizationParams().zeroPoint
+    private val input = ByteBuffer.allocateDirect(rgb.size * bytesPer(inType)).order(ByteOrder.nativeOrder())
     private val raw = FloatArray(MoveNetKeypoints.COUNT * 3)
-    private val output = ByteBuffer.allocateDirect(raw.size * 4).order(ByteOrder.nativeOrder())
+    private val output = ByteBuffer.allocateDirect(raw.size * bytesPer(outType)).order(ByteOrder.nativeOrder())
     private val outputView = output.asFloatBuffer()
     private val sampler = FrameSampler()
 
-    /** Finds one body in [region]; [kp] receives 17 x (y, x, score), normalized to the full image. */
-    fun run(frame: PixelFrame, region: CropRegion, kp: FloatArray) {
+    init {
+        require(inType == DataType.UINT8 || inType == DataType.INT8 || inType == DataType.FLOAT32) { "unsupported input $inType" }
+        require(outType == DataType.FLOAT32 || outType == DataType.UINT8 || outType == DataType.INT8) { "unsupported output $outType" }
+        require(outTensor.numElements() == raw.size) { "unexpected output size ${outTensor.numElements()}" }
+    }
+
+    /**
+     * Finds one body in [region]; [kp] receives 17 x (y, x, score), normalized to the full image.
+     * [mask] (image-normalized) is painted grey first, to hide another person.
+     */
+    fun run(frame: PixelFrame, region: CropRegion, kp: FloatArray, mask: CropRegion? = null) {
         sampler.sample(frame.data, frame.stride, frame.width, frame.height, region, model.inW, model.inH, rgb)
+        if (mask != null) paint(region, mask)
         invoke()
         for (i in 0 until MoveNetKeypoints.COUNT) {
             kp[i * 3] = region.yMin + region.height * raw[i * 3]
@@ -448,19 +521,53 @@ private class Engine(
         invoke()
     }
 
+    /** One blank frame: every output must be a finite number in the model's 0..1 range. */
+    fun selfTest(): Boolean {
+        invokeBlank()
+        return raw.all { it.isFinite() && it in -0.01f..1.01f }
+    }
+
+    /** Fills the part of the model input that [mask] covers with mid grey. */
+    private fun paint(region: CropRegion, mask: CropRegion) {
+        val x0 = (((mask.xMin - region.xMin) / region.width) * model.inW).toInt().coerceIn(0, model.inW)
+        val x1 = (((mask.xMin + mask.width - region.xMin) / region.width) * model.inW).toInt().coerceIn(0, model.inW)
+        val y0 = (((mask.yMin - region.yMin) / region.height) * model.inH).toInt().coerceIn(0, model.inH)
+        val y1 = (((mask.yMin + mask.height - region.yMin) / region.height) * model.inH).toInt().coerceIn(0, model.inH)
+        if (x1 <= x0 || y1 <= y0) return
+        for (y in y0 until y1) java.util.Arrays.fill(rgb, (y * model.inW + x0) * 3, (y * model.inW + x1) * 3, MASK_GREY)
+    }
+
     private fun invoke() {
         input.rewind()
-        input.put(rgb)
+        when (inType) {
+            DataType.UINT8 -> input.put(rgb)
+            // int8 inputs are the same pixels shifted by 128.
+            DataType.INT8 -> for (b in rgb) input.put((b.toInt() xor 0x80).toByte())
+            else -> for (b in rgb) input.putFloat((b.toInt() and 255).toFloat())
+        }
         input.rewind()
         output.rewind()
         interpreter.run(input, output)
-        outputView.rewind()
-        outputView.get(raw)
+        output.rewind()
+        when (outType) {
+            DataType.FLOAT32 -> {
+                outputView.rewind()
+                outputView.get(raw)
+            }
+            DataType.UINT8 -> for (i in raw.indices) raw[i] = ((output.get(i).toInt() and 255) - outZero) * outScale
+            else -> for (i in raw.indices) raw[i] = (output.get(i).toInt() - outZero) * outScale
+        }
     }
 
     override fun close() {
         runCatching { interpreter.close() }
         runCatching { delegate?.close() }
+    }
+
+    private companion object {
+        const val MASK_GREY: Byte = 127
+
+        fun bytesPer(type: DataType) = if (type == DataType.FLOAT32) 4 else 1
     }
 }
 

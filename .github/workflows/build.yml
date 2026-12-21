@@ -28,7 +28,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/src/main/assets
-          key: omc-models-movenet-v2
+          key: omc-models-movenet-v3
 
       - name: Download pose models
         if: steps.models.outputs.cache-hit != 'true'
@@ -36,10 +36,19 @@ jobs:
           mkdir -p app/src/main/assets
           base=https://tfhub.dev/google/lite-model/movenet
           q="?lite-format=tflite"
-          curl -fsSL -o app/src/main/assets/movenet_lightning.tflite "$base/singlepose/lightning/tflite/float16/4$q"
-          curl -fsSL -o app/src/main/assets/movenet_thunder.tflite "$base/singlepose/thunder/tflite/float16/4$q"
+          get() { curl -fsSL --retry 3 -o "app/src/main/assets/$1" "$base/$2$q"; }
+          get movenet_lightning.tflite singlepose/lightning/tflite/float16/4
+          get movenet_thunder.tflite singlepose/thunder/tflite/float16/4
+          # Optional speed-ups for the CPU; the app falls back to float16 without them.
+          get movenet_lightning_int8.tflite singlepose/lightning/tflite/int8/4 || echo "::warning::int8 Lightning not downloaded"
+          get movenet_thunder_int8.tflite singlepose/thunder/tflite/int8/4 || echo "::warning::int8 Thunder not downloaded"
           ls -l app/src/main/assets
-          test "$(stat -c%s app/src/main/assets/movenet_lightning.tflite)" -gt 1000000
+
+      # Every model must load and give 17 keypoints in range before it ships.
+      - name: Check pose models
+        run: |
+          python3 -m pip install --quiet ai-edge-litert numpy
+          python3 tools/check_models.py app/src/main/assets/*.tflite
 
       # Dev-only signing key kept in the Actions cache so builds can update each other.
       # If the cache is evicted (7 days unused), a new key is made and the app must be reinstalled once.

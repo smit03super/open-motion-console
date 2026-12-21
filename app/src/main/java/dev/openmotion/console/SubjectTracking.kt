@@ -2,6 +2,8 @@ package dev.openmotion.console
 
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
 
 /** One tracked person: a fixed player slot, the latest keypoints and the crop to look in next. */
 class Subject(val slot: Int) {
@@ -110,6 +112,135 @@ object SubjectTracking {
         a.swap(b)
         return true
     }
+
+    /**
+     * The area of [other]'s torso to grey out when looking for [me], in image-normalized units, or
+     * null when there is nothing to hide or the two torsos overlap (hiding it would hide [me] too).
+     * The torso is what MoveNet locks onto, so hiding it keeps each pass on its own person.
+     */
+    fun torsoMask(other: Subject, me: Subject): CropRegion? {
+        if (!other.found) return null
+        val box = torsoBox(other.kp) ?: return null
+        if (me.found) {
+            val mine = torsoBox(me.kp)
+            if (mine != null && overlaps(box, mine)) return null
+        }
+        return box
+    }
+
+    /** Shoulders and hips with a margin: yMin, xMin, height, width. Hips are guessed if not seen. */
+    private fun torsoBox(kp: FloatArray): CropRegion? {
+        val ls = MoveNetKeypoints.LEFT_SHOULDER
+        val rs = MoveNetKeypoints.RIGHT_SHOULDER
+        if (kp[ls * 3 + 2] < TRUST || kp[rs * 3 + 2] < TRUST) return null
+        var x0 = min(kp[ls * 3 + 1], kp[rs * 3 + 1])
+        var x1 = max(kp[ls * 3 + 1], kp[rs * 3 + 1])
+        val y0 = min(kp[ls * 3], kp[rs * 3])
+        var y1 = max(kp[ls * 3], kp[rs * 3])
+        var hips = 0
+        for (j in intArrayOf(MoveNetKeypoints.LEFT_HIP, MoveNetKeypoints.RIGHT_HIP)) {
+            if (kp[j * 3 + 2] < TRUST) continue
+            hips++
+            x0 = min(x0, kp[j * 3 + 1])
+            x1 = max(x1, kp[j * 3 + 1])
+            y1 = max(y1, kp[j * 3])
+        }
+        val width = x1 - x0
+        if (width < MIN_SIZE / 2f) return null
+        if (hips == 0) y1 = y0 + width * GUESSED_TORSO
+        val padX = width * MASK_PAD_X
+        val padY = (y1 - y0) * MASK_PAD_Y
+        return CropRegion(y0 - padY, x0 - padX, y1 - y0 + 2 * padY, width + 2 * padX)
+    }
+
+    private fun overlaps(a: CropRegion, b: CropRegion) =
+        a.xMin < b.xMin + b.width && b.xMin < a.xMin + a.width && a.yMin < b.yMin + b.height && b.yMin < a.yMin + a.height
+
+    /**
+     * Gives every elbow and wrist to the person it can belong to. A single-person model asked about
+     * one player sometimes reports the other player's hand when its own is hidden or blurred:
+     * - an elbow or wrist farther from its shoulder than an arm can reach is dropped;
+     * - when both players claim the same spot, it stays with the one whose shoulder is nearer
+     *   (relative to body size) and is dropped from the other.
+     * Dropped means score 0, so the game keeps the hand's last good position instead.
+     * [w] and [h] are the image size, for measuring in pixels.
+     */
+    fun resolveLimbs(a: Subject, b: Subject, w: Int, h: Int) {
+        if (!a.found || !b.found) return
+        val scaleA = bodyScale(a.kp, w, h)
+        val scaleB = bodyScale(b.kp, w, h)
+        if (scaleA <= 0f || scaleB <= 0f) return
+        dropOutOfReach(a.kp, scaleA, w, h)
+        dropOutOfReach(b.kp, scaleB, w, h)
+        val same = min(scaleA, scaleB) * SAME_SPOT
+        for (j in ARM_JOINTS) {
+            if (a.kp[j * 3 + 2] < TRUST) continue
+            for (k in ARM_JOINTS) {
+                if (b.kp[k * 3 + 2] < TRUST || dist(a.kp, j, b.kp, k, w, h) > same) continue
+                val fromA = dist(a.kp, j, a.kp, shoulderOf(j), w, h) / scaleA
+                val fromB = dist(b.kp, k, b.kp, shoulderOf(k), w, h) / scaleB
+                if (fromA <= fromB) b.kp[k * 3 + 2] = 0f else a.kp[j * 3 + 2] = 0f
+                if (a.kp[j * 3 + 2] < TRUST) break
+            }
+        }
+    }
+
+    private fun dropOutOfReach(kp: FloatArray, scale: Float, w: Int, h: Int) {
+        for (side in 0..1) {
+            val shoulder = MoveNetKeypoints.LEFT_SHOULDER + side
+            val elbow = LEFT_ELBOW + side
+            val wrist = LEFT_WRIST + side
+            if (kp[shoulder * 3 + 2] < TRUST) continue
+            if (kp[elbow * 3 + 2] >= TRUST && dist(kp, shoulder, kp, elbow, w, h) > scale * ELBOW_REACH) {
+                kp[elbow * 3 + 2] = 0f
+                kp[wrist * 3 + 2] = 0f
+            }
+            if (kp[wrist * 3 + 2] >= TRUST && dist(kp, shoulder, kp, wrist, w, h) > scale * WRIST_REACH) {
+                kp[wrist * 3 + 2] = 0f
+            }
+        }
+    }
+
+    /** Body size in pixels: shoulder width, or a share of torso height when turned sideways. */
+    private fun bodyScale(kp: FloatArray, w: Int, h: Int): Float {
+        val ls = MoveNetKeypoints.LEFT_SHOULDER
+        val rs = MoveNetKeypoints.RIGHT_SHOULDER
+        if (kp[ls * 3 + 2] < TRUST || kp[rs * 3 + 2] < TRUST) return 0f
+        val shoulders = dist(kp, ls, kp, rs, w, h)
+        val lh = MoveNetKeypoints.LEFT_HIP
+        val rh = MoveNetKeypoints.RIGHT_HIP
+        val torso = if (kp[lh * 3 + 2] >= TRUST && kp[rh * 3 + 2] >= TRUST) {
+            val dy = ((kp[lh * 3] + kp[rh * 3]) - (kp[ls * 3] + kp[rs * 3])) / 2f * h
+            val dx = ((kp[lh * 3 + 1] + kp[rh * 3 + 1]) - (kp[ls * 3 + 1] + kp[rs * 3 + 1])) / 2f * w
+            sqrt(dx * dx + dy * dy)
+        } else {
+            0f
+        }
+        return max(shoulders, torso * TORSO_SHARE)
+    }
+
+    private fun shoulderOf(joint: Int) = MoveNetKeypoints.LEFT_SHOULDER + (joint - LEFT_ELBOW) % 2
+
+    private fun dist(p: FloatArray, i: Int, q: FloatArray, j: Int, w: Int, h: Int): Float {
+        val dy = (p[i * 3] - q[j * 3]) * h
+        val dx = (p[i * 3 + 1] - q[j * 3 + 1]) * w
+        return sqrt(dx * dx + dy * dy)
+    }
+
+    private const val LEFT_ELBOW = 7
+    private const val LEFT_WRIST = 9
+    /** Left elbow, right elbow, left wrist, right wrist (MoveNet order). */
+    private val ARM_JOINTS = intArrayOf(7, 8, 9, 10)
+    private const val TRUST = 0.3f
+    /** Shoulder to elbow and to wrist, in body-scale units, with room for camera angle and error. */
+    private const val ELBOW_REACH = 1.5f
+    private const val WRIST_REACH = 2.6f
+    /** Two points this close (in body-scale units) are the same hand. */
+    private const val SAME_SPOT = 0.3f
+    private const val TORSO_SHARE = 0.6f
+    private const val GUESSED_TORSO = 1.4f
+    private const val MASK_PAD_X = 0.15f
+    private const val MASK_PAD_Y = 0.08f
 
     private const val MIN_SIZE = 0.05f
     private const val SAME_X = 0.5f

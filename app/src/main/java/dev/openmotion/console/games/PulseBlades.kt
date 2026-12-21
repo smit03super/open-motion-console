@@ -17,15 +17,17 @@ import kotlin.math.sqrt
  * track; cut pink with the left hand, blue with the right, along the arrow. Timing comes from the
  * music's playback position. Two players get the same blocks on their own lanes.
  *
- * Forgiving by design: any movement of the right hand through a block near its beat cuts it (only Hard
- * demands a real swipe along the arrow), late cuts get extra time to cover camera and TV delay, the other hand passing over a block does nothing, and below Hard a cut
- * against the arrow still scores fewer points. Arrows are introduced as the song goes on.
+ * Forgiving by design: a block can be cut anywhere along its flight, from the moment it gets close
+ * until just after its beat, either where it is drawn or where it is heading. There is no line to
+ * hit it on: cutting near the beat only earns a bonus. Any movement of the right hand through a block
+ * cuts it (only Hard demands a real swipe along the arrow), the other hand passing over a block does
+ * nothing, and below Hard a cut against the arrow still scores. Arrows are introduced as the song goes on.
  */
 class PulseBlades : MotionGame(
     id = "pulse_blades",
     title = "Pulse Blades",
     tagline = "Cut blocks to the beat",
-    howTo = "Swipe through each block as its frame closes. Pink: left hand. Blue: right hand.",
+    howTo = "Swipe through the blocks as they fly in. Pink: left hand. Blue: right hand.",
     theme = Color.rgb(244, 114, 182),
 ) {
     private enum class Dir(val dx: Float, val dy: Float) {
@@ -62,9 +64,11 @@ class PulseBlades : MotionGame(
     private var beatPulse = 0f
     private var total = 0
     private var lead = 2f
-    /** Seconds before and after the beat in which a cut counts. */
-    private var early = 0.28f
+    /** Seconds before the beat from which a block can be cut, and after it until it counts as missed. */
+    private var cutFrom = 1f
     private var late = 0.4f
+    /** Cuts this close to the beat score a bonus. */
+    private var early = 0.28f
     private val lastCut = FloatArray(MAX_SLOTS * 2)
 
     override val minSwipeSpeed: Float get() = if (level == Level.HARD) 0.9f else 0.25f
@@ -75,6 +79,7 @@ class PulseBlades : MotionGame(
         lead = when (level) { Level.EASY -> 2.4f; Level.NORMAL -> 2.1f; Level.HARD -> 1.6f }
         early = when (level) { Level.EASY -> 0.32f; Level.NORMAL -> 0.26f; Level.HARD -> 0.18f }
         late = when (level) { Level.EASY -> 0.45f; Level.NORMAL -> 0.36f; Level.HARD -> 0.22f }
+        cutFrom = when (level) { Level.EASY -> lead * 0.6f; Level.NORMAL -> lead * 0.55f; Level.HARD -> 0.45f }
         lastCut.fill(-1f)
         val seed = rng.nextInt()
         musicLoader = Thread({ music = Music(bpm, seed) }, "music-synth").also { it.start() }
@@ -209,6 +214,19 @@ class PulseBlades : MotionGame(
     private fun targetY(slot: Int, row: Int) = lanes[slot].y + (row - 0.24f) * cell(slot)
     private fun blockR(slot: Int) = cell(slot) * 0.42f
 
+    private class Flight(val x: Float, val y: Float, val r: Float)
+
+    /** Where block [n] is drawn [until] seconds before its beat: flying in from above the player's head. */
+    private fun flight(slot: Int, until: Float, n: Note): Flight {
+        val vx = lanes[slot].x
+        val vy = lanes[slot].y - lanes[slot].lane * 3.2f
+        val p = (1f - until / lead).coerceIn(0f, 1f)
+        val e = p * p
+        val tx = targetX(slot, n.col)
+        val ty = targetY(slot, n.row)
+        return Flight(vx + (tx - vx) * e, vy + (ty - vy) * e, blockR(slot) * (0.15f + 0.85f * e))
+    }
+
     override fun onSwipe(slot: Int, side: Int, x0: Float, y0: Float, x1: Float, y1: Float, speed: Float) {
         val dx = x1 - x0
         val dy = y1 - y0
@@ -218,13 +236,19 @@ class PulseBlades : MotionGame(
         for (i in firstLive until notes.size) {
             val n = notes[i]
             val off = t - n.time
-            if (off < -early) break
+            if (off < -cutFrom) break
             if (n.done[slot] || if (n.bomb) abs(off) > BOMB_WINDOW else off > late) continue
             // The other hand crossing a block is not a mistake.
             if (!n.bomb && (n.side != side || t - lastCut[slot * 2 + side] < RECUT_S)) continue
             val tx = targetX(slot, n.col)
             val ty = targetY(slot, n.row)
-            if (distToSegment(tx, ty, x0, y0, x1, y1) > blockR(slot) + (if (n.bomb) 0f else pad)) continue
+            val onTarget = distToSegment(tx, ty, x0, y0, x1, y1) <= blockR(slot) + (if (n.bomb) 0f else pad)
+            // Or where the player sees it right now, on its way in.
+            val onBlock = !n.bomb && run {
+                val f = flight(slot, -off, n)
+                distToSegment(f.x, f.y, x0, y0, x1, y1) <= f.r + pad
+            }
+            if (!onTarget && !onBlock) continue
             n.done[slot] = true
             if (!n.bomb) lastCut[slot * 2 + side] = t
             if (n.bomb) {
@@ -237,14 +261,14 @@ class PulseBlades : MotionGame(
                 miss(slot, tx, ty, "WRONG WAY")
                 continue
             }
-            val accuracy = 1f - if (off < 0f) -off / early else off / late
+            val at = if (onBlock && !onTarget) flight(slot, -off, n) else Flight(tx, ty, blockR(slot))
             when {
-                !along -> hit(slot, 40, tx, ty, "OK")
-                accuracy > 0.5f -> hit(slot, 100, tx, ty, "PERFECT")
-                else -> hit(slot, 70, tx, ty, "GOOD")
+                !along -> hit(slot, 50, at.x, at.y, "OK")
+                off > -early -> hit(slot, 100, at.x, at.y, "PERFECT")
+                else -> hit(slot, 80, at.x, at.y, "NICE")
             }
             audio.play(Audio.Sfx.HIT)
-            burst(tx, ty, dx / len, dy / len, if (n.side == 0) Art.LEFT_HAND else Art.RIGHT_HAND, blockR(slot))
+            burst(at.x, at.y, dx / len, dy / len, if (n.side == 0) Art.LEFT_HAND else Art.RIGHT_HAND, at.r)
         }
     }
 
@@ -303,16 +327,14 @@ class PulseBlades : MotionGame(
             if (n.done[slot]) continue
             val until = n.time - songTime
             val p = (1f - until / lead).coerceIn(0f, 1f)
-            val e = p * p
-            val tx = targetX(slot, n.col)
-            val ty = targetY(slot, n.row)
-            val alpha = (255 * (0.4f + 0.6f * p)).toInt()
-            drawBlock(c, art, sx(vx + (tx - vx) * e), sy(vy + (ty - vy) * e), r * (0.15f + 0.85f * e), n, alpha)
-            // A frame closes onto the target: swipe when it touches the block.
-            if (!n.bomb && until < CUE_S) {
-                val q = r * (1f + 1.1f * (until / CUE_S).coerceAtLeast(0f))
-                val ready = until < early * 0.5f
-                art.outline(c, sx(tx) - q, sy(ty) - q, sx(tx) + q, sy(ty) + q, if (ready) Color.WHITE else Art.withAlpha(Color.WHITE, 130), art.u(if (ready) 0.9f else 0.5f), q * 0.25f)
+            val f = flight(slot, until, n)
+            // Bright once it can be cut, faded while still too far away.
+            val cuttable = !n.bomb && until <= cutFrom
+            val alpha = if (cuttable) 255 else (255 * (0.35f + 0.45f * p)).toInt()
+            drawBlock(c, art, sx(f.x), sy(f.y), f.r * s, n, alpha)
+            if (cuttable) {
+                art.outline(c, sx(f.x) - f.r * s, sy(f.y) - f.r * s, sx(f.x) + f.r * s, sy(f.y) + f.r * s,
+                    Art.withAlpha(Color.WHITE, 170), art.u(0.45f), f.r * s * 0.25f)
             }
         }
     }
@@ -359,8 +381,6 @@ class PulseBlades : MotionGame(
         const val DIR_DOT = 0.42f
         /** Bombs only count while they are right in front of the player. */
         const val BOMB_WINDOW = 0.12f
-        /** The closing frame appears this long before the beat. */
-        const val CUE_S = 0.7f
         const val SHARD_LIFE = 0.8f
     }
 }

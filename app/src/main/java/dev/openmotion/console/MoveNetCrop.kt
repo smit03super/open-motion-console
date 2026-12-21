@@ -34,14 +34,20 @@ object MoveNetKeypoints {
 
     /**
      * 17 points ([k] holds y, x, score from [base]; image-normalized) -> the 33-point layout.
-     * Unmapped joints are hidden (visibility 0). With [mirror], x becomes 1 - x.
+     * Unmapped joints are hidden (visibility 0). Coordinates are re-normalized to [visible], the part
+     * of the image on screen; with [mirror], x then becomes 1 - x.
      */
-    fun toJoints(k: FloatArray, base: Int, mirror: Boolean): List<Joint> {
+    fun toJoints(
+        k: FloatArray,
+        base: Int,
+        mirror: Boolean,
+        visible: CropRegion = CropRegion(0f, 0f, 1f, 1f),
+    ): List<Joint> {
         val joints = ArrayList<Joint>(PoseTopology.COUNT)
         repeat(PoseTopology.COUNT) { joints.add(HIDDEN) }
         for (i in 0 until COUNT) {
-            val y = k[base + i * 3]
-            val x = k[base + i * 3 + 1]
+            val y = (k[base + i * 3] - visible.yMin) / visible.height
+            val x = (k[base + i * 3 + 1] - visible.xMin) / visible.width
             joints[TO_POSE33[i]] = Joint(if (mirror) 1f - x else x, y, k[base + i * 3 + 2])
         }
         joints[PoseTopology.LEFT_HAND] = hand(joints[LEFT_ELBOW_33], joints[PoseTopology.LEFT_WRIST])
