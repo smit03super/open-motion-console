@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.Process
 import android.os.SystemClock
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -18,6 +19,8 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
     @Volatile var pose: PoseFrame? = null
     @Volatile var cameraFrame: Bitmap? = null
     @Volatile var showCamera = true
+    /** True when [cameraFrame] is not yet mirrored (front camera): drawn flipped. */
+    @Volatile var cameraMirrored = false
     @Volatile var showHud = true
     @Volatile var hudLines: List<String> = emptyList()
     @Volatile var statusMessage: String? = null
@@ -39,6 +42,8 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
     private val panelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(200, 10, 10, 30) }
     private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(255, 250, 204, 21) }
     private val dest = RectF()
+    private val screen = RectF()
+    private var cameraMap = SliceGame.CameraMap(0f, 0f, 1f, 1f)
     val game = SliceGame()
     private val gameRenderer = GameRenderer(PLAYER_COLORS)
 
@@ -65,6 +70,7 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
     }
 
     private fun renderLoop() {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
         while (running) {
             val canvas: Canvas? = try {
                 holder.lockHardwareCanvas()
@@ -91,23 +97,29 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
         val imgW = (frame?.imageWidth ?: bitmap?.width ?: 640).toFloat()
         val imgH = (frame?.imageHeight ?: bitmap?.height ?: 480).toFloat()
 
-        // Letterbox the camera image into the screen.
-        val scale = minOf(w / imgW, h / imgH)
+        // Cover the whole screen with the camera image (center crop) so DeX/TV shows no side bars.
+        // Pose coordinates and the game use the same mapping, so what you see is what you hit.
+        val scale = maxOf(w / imgW, h / imgH)
         val dw = imgW * scale
         val dh = imgH * scale
         dest.set((w - dw) / 2f, (h - dh) / 2f, (w + dw) / 2f, (h + dh) / 2f)
 
         if (showCamera && bitmap != null) {
+            c.save()
+            if (cameraMirrored) c.scale(-1f, 1f, w / 2f, 0f)
             c.drawBitmap(bitmap, null, dest, cameraPaint)
-            c.drawRect(dest, dimPaint)
+            c.restore()
+            c.drawRect(0f, 0f, w, h, dimPaint)
         }
 
         val unit = h / 100f
         frame?.players?.forEach { drawPlayer(c, it, unit) }
 
         synchronized(game) {
-            game.update(SystemClock.elapsedRealtimeNanos(), frame, imgW / imgH)
-            gameRenderer.draw(c, game, dest)
+            cameraMap.set(dest.left / h, dest.top / h, dest.width() / h, dest.height() / h)
+            game.update(SystemClock.elapsedRealtimeNanos(), frame, w / h, cameraMap)
+            screen.set(0f, 0f, w, h)
+            gameRenderer.draw(c, game, screen)
         }
 
         textPaint.textSize = unit * 3.2f
