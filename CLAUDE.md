@@ -17,6 +17,10 @@ device test results the user reported, decisions made, and open issues. Read it 
   AGP 8.7.3, Kotlin 2.0.21, CameraX 1.4.1, TensorFlow Lite 2.16.1 (MoveNet).
 - Camera: CameraX Preview (720p, 16:9) shown by PreviewView (GPU composited, no CPU copy;
   back camera mirrored with scaleX) + ImageAnalysis RGBA 640x360 16:9 for tracking.
+- `MotionExposure`: short manual shutter (8.3 ms, or 10 ms under 50 Hz lamps) with matching ISO so fast hands
+  do not blur; falls back to automatic when too dark or unsupported ("Sharp motion" setting).
+- `RenderScale`: overlay drawn at up to 1080 lines, 720 if a game keeps missing refreshes. Menus track every
+  other camera frame to keep the phone cool.
 - Analysis -> `MoveNetTracker`, run synchronously on the camera thread. Single-pose Lightning/Thunder
   only, max 2 players. Each player is a `Subject` with a fixed slot and own body crop (P1 searches
   screen left, P2 right; `SubjectTracking` drops duplicates). Two players = two Lightning passes per

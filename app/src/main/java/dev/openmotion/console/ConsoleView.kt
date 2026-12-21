@@ -39,6 +39,15 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
     @Volatile var poseToDrawMs = 0L
         private set
 
+    /** A round is on screen: tracking then runs at the camera's full rate. */
+    @Volatile var playing = false
+        private set
+    /** Height the overlay is drawn at; the display scales it to the view. */
+    @Volatile var drawHeight = 0
+        private set
+    private val scale = RenderScale()
+    private var playingSince = 0L
+
     private val renderFps = RateCounter()
     @Volatile private var running = false
     private val renderThread = HandlerThread("render", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
@@ -65,6 +74,37 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
     }
 
     fun renderFps(): Float = renderFps.rate()
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        applyScale()
+    }
+
+    /** Main thread: sizes the drawing surface to at most [RenderScale.maxHeight] lines. */
+    private fun applyScale() {
+        val max = scale.maxHeight
+        if (width == 0 || height <= max) holder.setSizeFromLayout()
+        else holder.setFixedSize((width.toLong() * max / height).toInt(), max)
+    }
+
+    /** View pixels to the pixels the shell draws in. */
+    fun toDrawing(viewPixels: Float): Float = if (height == 0 || drawHeight == 0) viewPixels else viewPixels * drawHeight / height
+
+    /** Render thread, once per second of play: lowers the drawing size if frames keep being missed. */
+    private fun checkSpeed(now: Long) {
+        if (!playing) {
+            playingSince = 0L
+        } else if (playingSince == 0L) {
+            playingSince = now
+        } else if (now - playingSince >= 1_000_000_000L) {
+            playingSince = now
+            val fps = renderFps.rate()
+            if (scale.report(fps, display?.refreshRate ?: 60f)) {
+                AppLog.i("Drawing at %.0f fps is too slow; overlay now ${scale.maxHeight} lines".format(fps))
+                post { applyScale() }
+            }
+        }
+    }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         running = true
@@ -96,6 +136,7 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
         val canvas = runCatching { holder.lockHardwareCanvas() }.getOrNull() ?: return
         // Vsync time on the clock poses use, so motion advances evenly from frame to frame.
         val now = SystemClock.elapsedRealtimeNanos() - (System.nanoTime() - frameTimeNanos).coerceAtLeast(0L)
+        drawHeight = canvas.height
         try {
             draw(canvas, canvas.width.toFloat(), canvas.height.toFloat(), now)
         } catch (t: Throwable) {
@@ -104,6 +145,7 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
             runCatching { holder.unlockCanvasAndPost(canvas) }
         }
         renderFps.tick()
+        checkSpeed(now)
     }
 
     private fun draw(c: Canvas, w: Float, h: Float, now: Long) {
@@ -125,6 +167,7 @@ class ConsoleView(context: Context) : SurfaceView(context), SurfaceHolder.Callba
 
         val shell = shell
         val inGame = shell?.inGame ?: false
+        playing = inGame
         if (inGame) {
             // Soft darkening keeps game art readable over a busy room.
             art.fill.color = Color.argb(70, 0, 0, 0)

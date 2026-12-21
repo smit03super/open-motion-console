@@ -46,6 +46,8 @@ class MainActivity : ComponentActivity(), Shell.Host {
     @Volatile private var trackerConfig: TrackerConfig? = null
     @Volatile private var failedConfig: TrackerConfig? = null
     @Volatile private var processorLabel = "-"
+    /** Analysis thread: the previous camera frame was not tracked. */
+    private var skipped = false
     private var trackerGeneration = 0
     /** People to follow right now: one in menus, the lobby's choice in games. */
     @Volatile private var trackedPlayers = 1
@@ -139,6 +141,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
         camera.start(
             settings.facing,
             surface,
+            settings.sharpMotion,
             onBound = { desc ->
                 // PreviewView already mirrors the front camera; mirror the back one too so both act like a mirror.
                 preview.scaleX = if (desc.facing == CameraFacing.BACK) -1f else 1f
@@ -169,6 +172,9 @@ class MainActivity : ComponentActivity(), Shell.Host {
         cameraFps.tick()
         val config = trackerConfig ?: return
         if (config == failedConfig) return
+        // Menus only need a pointer: half the tracking there keeps the phone cooler, so games run faster for longer.
+        skipped = !view.playing && !skipped
+        if (skipped) return
         try {
             var t = tracker
             if (t == null || t.config != config) {
@@ -208,7 +214,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
                 view.renderFps(), cameraFps.rate(), fps, trackingFps.rate(),
             ),
             if (f != null) {
-                "Inference ${f.inferenceMs} | Camera-to-pose ${f.latencyMs} | Pose-to-draw ${view.poseToDrawMs} ms"
+                "Inference ${f.inferenceMs} | Camera-to-pose ${f.latencyMs} | Pose-to-draw ${view.poseToDrawMs} ms | Shutter ${camera.exposureLabel} | Drawn ${view.drawHeight}p"
             } else {
                 "Inference -"
             },
@@ -244,6 +250,10 @@ class MainActivity : ComponentActivity(), Shell.Host {
         },
         Shell.SettingRow("Beat sync (raise if blocks come before the beat)", "${settings.beatOffsetMs} ms") { d ->
             settings.beatOffsetMs = Settings.BEAT_OFFSETS.step(settings.beatOffsetMs, d)
+        },
+        Shell.SettingRow("Sharp motion (turn off if the picture is too dark)", onOff(settings.sharpMotion)) {
+            settings.sharpMotion = !settings.sharpMotion
+            startCamera()
         },
         Shell.SettingRow("One-player tracking", if (settings.accurateModel) "Accurate" else "Fast") {
             settings.accurateModel = !settings.accurateModel
@@ -326,7 +336,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_UP) shell.onClick(event.x, event.y)
+        if (event.actionMasked == MotionEvent.ACTION_UP) shell.onClick(view.toDrawing(event.x), view.toDrawing(event.y))
         return true
     }
 

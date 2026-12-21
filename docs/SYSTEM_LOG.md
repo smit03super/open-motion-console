@@ -271,3 +271,27 @@ each their own slot back after crossing. Overlapping people drop to one player f
 **Open issues**
 - Two-player frame rate on the S8 is still unmeasured. Needed: the stats lines during a two-player round,
   which name the mode ("GPU + CPU x2", "x2 in turn" or "taking turns").
+
+---
+
+## 2026-12-21: Hardware pass: camera shutter, drawing size, heat
+
+**Builds 10 and 11**: CI passed. Build 11 is `main` after PR #7 (same code as 10). User asked for the fast model by
+default (it already was) and for more efficient use of the hardware. No device numbers yet.
+
+**Changed**
+- Camera exposure was automatic, which can hold the shutter open for up to 33 ms at 30 fps and blur fast hands.
+  `MotionExposure` now asks for 8.3 ms with matching gain where the camera allows manual control.
+- Overlay drawing is capped at 1080 lines and drops to 720 after 4 slow seconds in a game (`RenderScale`).
+- Menus track every other camera frame: less heat before and between rounds.
+- Stats overlay shows the real shutter time, ISO and drawing height.
+
+**Checked and left alone**: camera preview stays on TextureView (the back camera must be mirrored, which SurfaceView
+cannot do on Android 9); 32-bit libraries stay (3.5 MB, needed by cheap phones).
+
+**Checks**: 43 unit tests pass, including a simulated camera in normal, dim, dark, changing and 50 Hz light and one
+that ignores manual requests. Not tried on a real camera.
+
+**Open issues**
+- Does the S8 rear camera accept manual exposure, and is the picture bright enough? The "Shutter" stat answers it.
+- Two-player frame rate on the S8 is still unmeasured.

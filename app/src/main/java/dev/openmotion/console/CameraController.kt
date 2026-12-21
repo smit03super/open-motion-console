@@ -3,7 +3,11 @@ package dev.openmotion.console
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.os.Process
 import android.os.SystemClock
 import android.util.Range
@@ -12,9 +16,12 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import androidx.activity.ComponentActivity
 import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -68,13 +75,21 @@ class CameraController(
     @Volatile var fpsRange: Range<Int>? = null
         private set
 
+    /** Shutter time and sensitivity of the latest frame, e.g. "8.3 ms ISO 640", for the HUD. */
+    @Volatile var exposureLabel = "-"
+        private set
+    /** Short-exposure control for the bound camera, or null if off or unsupported. */
+    private class Shutter(val camera: Camera, val control: MotionExposure, val frameNanos: Long)
+    @Volatile private var shutter: Shutter? = null
+
     /**
-     * Binds the camera. [preview] receives the display stream (null to show no camera image).
+     * Binds the camera. [sharpMotion] shortens the exposure where the camera allows it. [preview] receives the display stream (null to show no camera image).
      * [onBound] runs on the main thread after binding, e.g. to mirror the preview view.
      */
     fun start(
         requested: CameraFacing,
         preview: Preview.SurfaceProvider?,
+        sharpMotion: Boolean,
         onBound: (CameraDesc) -> Unit,
         onError: (Throwable) -> Unit,
     ) {
@@ -83,10 +98,10 @@ class CameraController(
             try {
                 val provider = future.get()
                 val desc = try {
-                    bind(provider, requested, preview, highFps = true)
+                    bind(provider, requested, preview, sharpMotion, highFps = true)
                 } catch (t: Throwable) {
                     AppLog.w("Camera bind with high frame rate failed; retrying at default rate", t)
-                    bind(provider, requested, preview, highFps = false)
+                    bind(provider, requested, preview, sharpMotion, highFps = false)
                 }
                 onBound(desc)
             } catch (t: Throwable) {
@@ -101,8 +116,10 @@ class CameraController(
         provider: ProcessCameraProvider,
         requested: CameraFacing,
         previewSurface: Preview.SurfaceProvider?,
+        sharpMotion: Boolean,
         highFps: Boolean,
     ): CameraDesc {
+        shutter = null
         provider.unbindAll()
 
         val infos = provider.availableCameraInfos
@@ -131,19 +148,72 @@ class CameraController(
             Camera2Interop.Extender(analysisBuilder).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
             Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
         }
+        val control = if (sharpMotion) sensorLimits(c2)?.let { MotionExposure(it) } else null
+        Camera2Interop.Extender(analysisBuilder).setSessionCaptureCallback(exposureReader(control))
         val analysis = analysisBuilder.build()
         analysis.setAnalyzer(executor) { proxy -> handle(proxy) }
 
-        if (previewSurface != null) {
+        val camera = if (previewSurface != null) {
             val preview = previewBuilder.build().also { it.setSurfaceProvider(previewSurface) }
             provider.bindToLifecycle(activity, selector, preview, analysis)
         } else {
             provider.bindToLifecycle(activity, selector, analysis)
         }
+        shutter = control?.let { Shutter(camera, it, 1_000_000_000L / (range?.upper ?: DEFAULT_FPS)) }
         fpsRange = range
         active = chosen
         AppLog.i("Using $chosen, fps range ${range ?: "default"}")
         return chosen
+    }
+
+    /** The sensor's manual range, or null if apps may not control it. */
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun sensorLimits(c2: Camera2CameraInfo): SensorLimits? {
+        val manual = c2.getCameraCharacteristic(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+            ?.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) ?: false
+        val exposure = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val iso = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        if (!manual || exposure == null || iso == null) {
+            AppLog.i("Camera has no manual exposure; keeping automatic")
+            return null
+        }
+        AppLog.i("Manual exposure $exposure ns, ISO $iso")
+        return SensorLimits(exposure.lower, exposure.upper, iso.lower, iso.upper)
+    }
+
+    private fun exposureReader(control: MotionExposure?) = object : CameraCaptureSession.CaptureCallback() {
+        private var frames = 0
+
+        override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return
+            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: return
+            val gain = iso * (result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100) / 100f
+            if (frames++ % LABEL_EVERY == 0) exposureLabel = String.format(Locale.US, "%.1f ms ISO %.0f", exposure / 1e6, gain)
+            control?.onResult(
+                exposure, gain,
+                settled = result.get(CaptureResult.CONTROL_AE_STATE) == CameraMetadata.CONTROL_AE_STATE_CONVERGED,
+                mains50 = result.get(CaptureResult.STATISTICS_SCENE_FLICKER) == CameraMetadata.STATISTICS_SCENE_FLICKER_50HZ,
+            )
+        }
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun adjustExposure(frame: RgbaFrame) {
+        val s = shutter ?: return
+        val command = s.control.onFrame(frame.meanGreen(), SystemClock.elapsedRealtimeNanos()) ?: return
+        AppLog.i("Exposure: $command")
+        val control = Camera2CameraControl.from(s.camera.cameraControl)
+        when (command) {
+            MotionExposure.Command.Auto -> control.clearCaptureRequestOptions()
+            is MotionExposure.Command.Manual -> control.setCaptureRequestOptions(
+                CaptureRequestOptions.Builder()
+                    .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                    .setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, command.exposureNanos)
+                    .setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, command.iso)
+                    .setCaptureRequestOption(CaptureRequest.SENSOR_FRAME_DURATION, s.frameNanos)
+                    .build(),
+            )
+        }
     }
 
     private fun selector16x9(size: Size) = ResolutionSelector.Builder()
@@ -199,6 +269,7 @@ class CameraController(
                 upright.copyPixelsToBuffer(packed)
                 RgbaFrame(packed, upright.width, upright.height, upright.width * 4)
             }
+            adjustExposure(rgba)
             onFrame(CameraFrame(rgba, captureNanos, mirror = true))
         } catch (t: Throwable) {
             AppLog.e("Frame processing failed", t)
@@ -218,6 +289,9 @@ class CameraController(
     }
 
     private companion object {
+        const val DEFAULT_FPS = 30
+        /** Exposure results between HUD label updates. */
+        const val LABEL_EVERY = 10
         const val MAX_FRAME_AGE_NANOS = 500_000_000L
     }
 }
