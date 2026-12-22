@@ -32,8 +32,9 @@ def smear(im,k,rng,lo=8,hi=26):
         out=out*(1-m)+acc/n*m
     return out
 def degrade(im,rng):
-    im=im*rng.uniform(.55,1.25)+rng.uniform(-12,12); im=im*rng.uniform(.93,1.07,3)
-    if rng.random()<.5: im=im+rng.normal(0,rng.uniform(2,12),im.shape)
+    if rng.random()<.3: q=int(rng.integers(80,160)); im=np.asarray(Image.fromarray(im.clip(0,255).astype(np.uint8)).resize((q,q),Image.BILINEAR).resize((N,N),Image.BILINEAR),np.float32)
+    im=im*rng.uniform(.3,1.25)+rng.uniform(-10,12); im=im*rng.uniform(.93,1.07,3)
+    if rng.random()<.5: im=im+rng.normal(0,rng.uniform(2,14),im.shape)
     return im.clip(0,255)
 G=torch.arange(48).float()
 def decode(c,h,o,r):

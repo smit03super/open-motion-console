@@ -1,4 +1,4 @@
-"""python data.py train|val IMAGES OUT : downloads COCO people and crops them the way the app does."""
+"""python data.py train|val IMAGES OUT [SKIP] : downloads COCO people and crops them the way the app does."""
 import json,random,sys,io,os,time,urllib.request,numpy as np
 from concurrent.futures import ThreadPoolExecutor
 from PIL import Image
@@ -25,9 +25,9 @@ def get(url):
     for t in range(4):
         try: return urllib.request.urlopen(url,timeout=30).read()
         except Exception: time.sleep(1+t)
-def build(split,nimg,out):
+def build(split,nimg,out,skip=0):
     J,by,P=pick(split); print(split,'people',len(P),flush=True)
-    imgs=sorted({p[0] for p in P}); random.Random(1).shuffle(imgs); keep=set(imgs[:nimg]); g={}
+    imgs=sorted({p[0] for p in P}); random.Random(1).shuffle(imgs); keep=set(imgs[skip:skip+nimg]); g={}
     for p in P:
         if p[0] in keep: g.setdefault(p[0],[]).append(p)
     def one(item):
@@ -55,4 +55,4 @@ def build(split,nimg,out):
                     if n<cap: X[n]=x; K.append(k); O.append(o); n+=1
             print(q,n,flush=True)
     X.flush(); np.savez(out+'.npz',k=np.stack(K),o=np.stack(O)); print('done',n,flush=True)
-build(sys.argv[1],int(sys.argv[2]),sys.argv[3])
+build(sys.argv[1],int(sys.argv[2]),sys.argv[3],int(sys.argv[4]) if len(sys.argv)>4 else 0)

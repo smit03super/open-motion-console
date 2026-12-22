@@ -373,3 +373,24 @@ models added about 10 MB, more than minifying saved.
 
 **Build 17**: CI passed. **Changed**: at the user's request, removed MoveNet Thunder and the "One-player tracking"
 setting; Lightning (float16 on GPU, int8 on CPU) is the only model. APK 37.2 MB -> 17.5 MB. 43 unit tests pass.
+
+---
+
+## 2026-12-22: Pose model fine-tuned for fast hands and dim light
+
+**Build 18** (Accurate option removed): CI passed. User asked to fine-tune the fast model and make it better all round.
+
+**Changed**: both MoveNet Lightning files now come from `models/` in the repo instead of a download. They were fine-tuned
+on 13,529 COCO people (about 70 minutes, 4 CPU cores) with simulated swing blur. Same graph and size as before.
+
+**Test** (2,336 people from COCO val2017, never used in training). Joints within 20% of torso length, stock -> new:
+
+| | wrists, GPU file | all joints, GPU file | wrists, CPU file | all joints, CPU file |
+|---|---|---|---|---|
+| sharp | 70.7 -> 70.9 | 79.3 -> 81.4 | 66.7 -> 65.9 | 77.2 -> 78.9 |
+| smeared | 34.8 -> 66.8 | 70.1 -> 78.9 | 33.4 -> 62.3 | 68.4 -> 76.8 |
+| swung around the elbow (not trained on) | 39.4 -> 62.8 | 70.7 -> 78.3 | 37.0 -> 59.2 | 69.1 -> 75.8 |
+| dim and grainy | 38.6 -> 56.8 | 54.1 -> 72.9 | 35.6 -> 50.5 | 51.5 -> 69.1 |
+
+**Open issues**: blur and dim light in that test are simulated; not tried on the S8. A second training stage on about
+50,000 people is running.

@@ -23,30 +23,11 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Cache pose models
-        id: models
-        uses: actions/cache@v4
-        with:
-          path: app/src/main/assets
-          key: omc-models-movenet-v4
-
-      - name: Download pose models
-        if: steps.models.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p app/src/main/assets
-          base=https://tfhub.dev/google/lite-model/movenet
-          q="?lite-format=tflite"
-          get() { curl -fsSL --retry 3 -o "app/src/main/assets/$1" "$base/$2$q"; }
-          get movenet_lightning.tflite singlepose/lightning/tflite/float16/4
-          # Optional speed-up for the CPU; the app falls back to float16 without them.
-          get movenet_lightning_int8.tflite singlepose/lightning/tflite/int8/4 || echo "::warning::int8 Lightning not downloaded"
-          ls -l app/src/main/assets
-
       # Every model must load and give 17 keypoints in range before it ships.
       - name: Check pose models
         run: |
           python3 -m pip install --quiet ai-edge-litert numpy
-          python3 tools/check_models.py app/src/main/assets/*.tflite
+          python3 tools/check_models.py models/*.tflite
 
       # Dev-only signing key kept in the Actions cache so builds can update each other.
       # If the cache is evicted (7 days unused), a new key is made and the app must be reinstalled once.

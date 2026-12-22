@@ -1,0 +1,5 @@
+movenet_lightning.tflite and movenet_lightning_int8.tflite are modified versions of MoveNet SinglePose Lightning
+by Google, licensed under the Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
+Changes: the weights were fine-tuned for motion blur and dim light with tools/finetune in
+https://github.com/smit03super/open-motion-console, using people from the COCO dataset
+(https://cocodataset.org; annotations by the COCO Consortium, CC BY 4.0).

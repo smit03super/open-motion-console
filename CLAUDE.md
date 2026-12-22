@@ -43,8 +43,9 @@ device test results the user reported, decisions made, and open issues. Read it 
   Shift. Rounds take a `Setup` (names, level, seconds); every target has an owner; rounds wait for all
   players to be in view and freeze when nobody is. Sound and music are synthesized (`Audio`, `Synth`).
 - Crash report saved to disk and shown on next launch; "Share logs" from an in-memory ring buffer.
-- CI: `.github/workflows/build.yml` builds on every push to main, downloads
-  the MoveNet `.tflite` models (float16 + int8) into assets, checks them with `tools/check_models.py`, runs the unit
+- CI: `.github/workflows/build.yml` builds on every push to main, checks
+  the pose models in `models/` (float16 + int8 MoveNet Lightning, fine-tuned for blur and dim light; see
+  `tools/finetune/README.md`) with `tools/check_models.py`, runs the unit
   tests, builds the **release** variant (not debuggable: debuggable APKs run much slower; R8 removes unused code but
   keeps names, see `app/proguard-rules.pro`: anything native code or reflection looks up by name needs a keep rule
   there), signs with a dev key kept in the Actions cache,

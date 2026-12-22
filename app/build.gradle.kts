@@ -63,6 +63,9 @@ android {
         unitTests.isReturnDefaultValues = true
     }
 
+    // The fine-tuned pose models and their notice, straight from the repository.
+    sourceSets.getByName("main").assets.srcDir(rootProject.file("models"))
+
     androidResources {
         noCompress += "tflite"
     }

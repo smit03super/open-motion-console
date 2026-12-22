@@ -21,8 +21,8 @@ if __name__=='__main__':
     K=np.stack(K)
     A=np.stack([arc(cl[i].astype(np.float32),K[i],np.random.default_rng(i+9)).round().clip(0,255).astype(np.uint8) for i in range(len(cl))])
     for p in sys.argv[1:]:
-        it=Interpreter(p,num_threads=4); it.allocate_tensors(); a,b=it.get_input_details()[0]['index'],it.get_output_details()[0]['index']; print(p)
-        for q,Z in(('clean',cl),('smear',sm),('swing',A)):
+        it=Interpreter(p,num_threads=1); it.allocate_tensors(); a,b=it.get_input_details()[0]['index'],it.get_output_details()[0]['index']; print(p)
+        for q,Z in(('clean',cl),('smear',sm),('swing',A),('dim',[np.clip(x*.3+np.random.default_rng(j).normal(0,8,x.shape),0,255).round().astype(np.uint8) for j,x in enumerate(cl)])):
             R=[]
             for x in Z: it.set_tensor(a,x[None]); it.invoke(); R.append(it.get_tensor(b)[0,0].copy())
             show('  '+q,score(np.stack(R),K))

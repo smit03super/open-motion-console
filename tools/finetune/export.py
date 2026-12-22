@@ -6,7 +6,7 @@ A='stock/'
 def loc(vec,buf):   # byte offset of a numpy view into the file
     return vec.__array_interface__['data'][0]-buf.__array_interface__['data'][0]
 def export(state,srcf,src8,outf,out8):
-    n=Net(srcf); 
+    n=Net(srcf)
     if state is not None: n.load_state_dict(state)
     convs=[(o[0],o[3],o[4]) for o in n.ops if o[0].endswith('CONV_2D')]
     def tfl(kind,w): w=n.P[w].detach().numpy(); return w.transpose(0,2,3,1) if kind=='CONV_2D' else w.transpose(1,2,3,0)

@@ -1,12 +1,17 @@
-"""python train.py MINUTES LEARNING_RATE NAME [START.pt] -> data/NAME.pt. See README.md."""
+"""python train.py MINUTES LEARNING_RATE NAME [START.pt] -> data/NAME.pt.
+With START, that model is also the teacher. Uses data/more too, if downloaded. See README.md."""
 import sys
-import numpy as np,torch,time,torch.nn.functional as F,copy
+import numpy as np,torch,time,os,torch.nn.functional as F,copy
 from common import *; from net import Net
 MIN=float(sys.argv[1]); LR=float(sys.argv[2]); NAME=sys.argv[3]; BS=24
 torch.set_num_threads(4); torch.manual_seed(0)
 M='stock/movenet_lightning.tflite'
 set_decoder(M)
-L=np.load('data/train.npz'); n=len(L['k']); X=np.load('data/train.x.npy',mmap_mode='r'); K,O=L['k'],L['o']; NV=600
+parts=[q for q in('data/train','data/more') if os.path.exists(q+'.npz')]; Ls=[np.load(q+'.npz') for q in parts]; Xs=[np.load(q+'.x.npy',mmap_mode='r') for q in parts]
+K,O=(np.concatenate([l[q] for l in Ls]) for q in('k','o')); n=len(K); NV=600; first=len(Ls[0]['k'])
+class Photos:
+    def __getitem__(s,i): return Xs[0][i] if i<first else Xs[1][i-first]
+X=Photos()
 print('train people',n-NV,flush=True)
 class DS(torch.utils.data.IterableDataset):
     def __iter__(s):
@@ -17,6 +22,7 @@ class DS(torch.utils.data.IterableDataset):
             yield ref,im.astype(np.float32),k.astype(np.float32),o.astype(np.float32)
 dl=iter(torch.utils.data.DataLoader(DS(),BS,num_workers=2,prefetch_factor=4))
 net=Net(M); t0=Net(M).eval()
+if len(sys.argv)>4: t0.load_state_dict(torch.load(sys.argv[4]))
 for p in t0.parameters(): p.requires_grad_(False)
 if len(sys.argv)>4: net.load_state_dict(torch.load(sys.argv[4]))
 ema=copy.deepcopy(net.state_dict())

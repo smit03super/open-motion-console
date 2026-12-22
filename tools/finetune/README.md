@@ -1,7 +1,7 @@
 # Fine-tuning MoveNet Lightning for fast hands
 
 Stock MoveNet loses wrists that are smeared by a fast swing. These scripts continue its training on COCO people
-with simulated swing blur, then write the new weights into the original `.tflite` files (same graph, size and speed).
+with simulated swing blur, then write the new weights into the original `.tflite` files (same graph, size and speed). The results ship from `models/`.
 
 Runs on a CPU: about 25 minutes of downloads and 1-2 hours of training on 4 cores, 8 GB of disk.
 
@@ -10,6 +10,7 @@ Runs on a CPU: about 25 minutes of downloads and 1-2 hours of training on 4 core
     # unzip COCO's annotations_trainval2017.zip into data/
     python data.py train 9000 data/train
     python data.py val 1500 data/val
+    python data.py train 24000 data/more 9000   # optional: more people, 13 GB
     python train.py 9 1e-4 warm
     python train.py 60 2e-4 final data/warm.pt
     python export.py data/final.pt out/movenet_lightning
