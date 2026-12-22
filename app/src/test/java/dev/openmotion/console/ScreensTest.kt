@@ -18,7 +18,10 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import dev.openmotion.console.games.FogPainters
 import dev.openmotion.console.games.PulseBlades
+import dev.openmotion.console.games.RooftopCourier
+import dev.openmotion.console.games.Updraft
 import java.io.File
 import java.time.Duration
 import org.robolectric.shadows.ShadowSystemClock
@@ -38,7 +41,8 @@ class ScreensTest {
         override var level = MotionGame.Level.NORMAL
         var tracked = 1
         override fun trackPlayers(count: Int) { tracked = count }
-        override fun settingsRows() = List(13) { Shell.SettingRow("Setting $it", if (it < 10) "On" else null) {} }
+        override fun settingsRows() = List(14) { Shell.SettingRow("Setting $it", if (it < 11) "On" else null) { settingPresses++ } }
+        var settingPresses = 0
     }
 
     private val context: Context get() = ApplicationProvider.getApplicationContext()
@@ -54,6 +58,8 @@ class ScreensTest {
     private var pose: PoseFrame? = null
     /** Players the fake camera reports, as (slot, body center x). */
     private var people = listOf(0 to 0.5f)
+    /** Replaces the flailing body: joints for (slot, body center x, seconds). */
+    private var actor: ((Int, Float, Double) -> PlayerPose)? = null
 
     @Before
     fun setUp() {
@@ -95,7 +101,7 @@ class ScreensTest {
     private fun step(draw: Boolean) {
         ShadowSystemClock.advanceBy(Duration.ofNanos(1_000_000_000L / FPS))
         val now = SystemClock.elapsedRealtimeNanos()
-        if (frames++ % 2 == 0) pose = PoseFrame(people.map { flail(it.first, it.second, now / 1e9) }, 640, 360, 15, 40, now, now - 40_000_000L)
+        if (frames++ % 2 == 0) pose = PoseFrame(people.map { (actor ?: ::flail)(it.first, it.second, now / 1e9) }, 640, 360, 15, 40, now, now - 40_000_000L)
         // Drawing at 1080p in software is slow: run the logic on a clipped canvas between screenshots.
         canvas.save()
         if (draw) canvas.drawColor(Color.rgb(70, 72, 80)) else canvas.clipRect(0, 0, 1, 1)
@@ -113,11 +119,58 @@ class ScreensTest {
 
     private fun openGame(index: Int) {
         run(0.1)
-        repeat(index) { press(Shell.Action.RIGHT) }
+        repeat(index / 4) { press(Shell.Action.DOWN) }
+        repeat(index % 4) { press(Shell.Action.RIGHT) }
         press(Shell.Action.CONFIRM)
     }
 
-    private fun playThrough(index: Int, players: Int) {
+    private fun indexOf(id: String) = shell.games.indexOfFirst { it.id == id }.also { require(it >= 0) { id } }
+
+    /** Someone standing still, with chosen offsets and arms, in the flailing body's proportions. */
+    private fun stand(
+        slot: Int, cx: Float, lean: Float = 0f, drop: Float = 0f,
+        elbows: Float = -1f, leftHand: Pair<Float, Float>? = null, rightHand: Pair<Float, Float>? = null,
+    ): PlayerPose {
+        val j = MutableList(PoseTopology.COUNT) { Joint(cx, 0.6f, 0f) }
+        fun set(i: Int, x: Float, y: Float) { j[i] = Joint(x, y, 0.9f) }
+        val x = cx + lean * SHOULDERS
+        val y = 0.42f + drop * SHOULDERS * ASPECT
+        set(11, x - SHOULDERS / 2f, y); set(12, x + SHOULDERS / 2f, y)
+        set(23, cx - 0.03f, 0.65f); set(24, cx + 0.03f, 0.65f)
+        for (side in 0..1) {
+            val sign = if (side == 0) -1 else 1
+            val upper = SHOULDERS * 0.85f
+            val ey = y - elbows * upper * ASPECT
+            val ex = x + sign * (SHOULDERS / 2f + upper * kotlin.math.sqrt(1f - elbows * elbows))
+            set(13 + side, ex, ey)
+            val hand = if (side == 0) leftHand else rightHand
+            set(19 + side, hand?.first ?: ex, hand?.second ?: (ey - elbows * upper * ASPECT))
+        }
+        return PlayerPose(slot, j)
+    }
+
+    private fun startGame(id: String, level: MotionGame.Level, players: Int = 1): MotionGame {
+        host.level = level
+        host.players = players
+        people = if (players == 1) listOf(0 to 0.5f) else listOf(0 to 0.27f, 1 to 0.73f)
+        openGame(indexOf(id))
+        press(Shell.Action.CONFIRM)
+        return shell.games[indexOf(id)]
+    }
+
+    private fun playOut(g: MotionGame) {
+        var left = 90 * FPS
+        while (g.phase != MotionGame.Phase.OVER && left-- > 0) step(draw = false)
+        assertEquals(MotionGame.Phase.OVER, g.phase)
+    }
+
+    private fun finish(g: MotionGame) {
+        playOut(g)
+        g.players.forEach { println("${g.id} bot P${it.slot + 1}: ${it.score}, ${it.hits} hits, ${it.misses} misses") }
+    }
+
+    private fun playThrough(id: String, players: Int) {
+        val index = indexOf(id)
         host.players = players
         people = if (players == 1) listOf(0 to 0.5f) else listOf(0 to 0.27f, 1 to 0.73f)
         val g = shell.games[index]
@@ -135,20 +188,229 @@ class ScreensTest {
         assertEquals(MotionGame.Phase.OVER, g.phase)
         assertEquals(players, g.players.size)
         g.players.forEach { p -> println("${g.id} ${players}p P${p.slot + 1}: ${p.score}, ${p.hits} hits, ${p.misses} misses") }
-        assertTrue("nobody could score in ${g.id}", g.players.all { it.hits > 0 } || g.id == "shape_shift")
+        assertTrue("nobody could score in ${g.id}", g.players.all { it.hits > 0 } || g.id in NEEDS_AIM)
         shoot("${g.id}_${players}p_results")
     }
 
-    @Test fun pulseBladesSolo() = playThrough(0, 1)
-    @Test fun pulseBladesDuo() = playThrough(0, 2)
-    @Test fun lanternSolo() = playThrough(1, 1)
-    @Test fun lanternDuo() = playThrough(1, 2)
-    @Test fun keeperSolo() = playThrough(2, 1)
-    @Test fun keeperDuo() = playThrough(2, 2)
-    @Test fun popPadsSolo() = playThrough(3, 1)
-    @Test fun popPadsDuo() = playThrough(3, 2)
-    @Test fun shapeShiftSolo() = playThrough(4, 1)
-    @Test fun shapeShiftDuo() = playThrough(4, 2)
+    @Test fun pulseBladesSolo() = playThrough("pulse_blades", 1)
+    @Test fun pulseBladesDuo() = playThrough("pulse_blades", 2)
+    @Test fun lanternSolo() = playThrough("lantern_slash", 1)
+    @Test fun lanternDuo() = playThrough("lantern_slash", 2)
+    @Test fun keeperSolo() = playThrough("keeper", 1)
+    @Test fun keeperDuo() = playThrough("keeper", 2)
+    @Test fun popPadsSolo() = playThrough("pop_pads", 1)
+    @Test fun popPadsDuo() = playThrough("pop_pads", 2)
+    @Test fun shapeShiftSolo() = playThrough("shape_shift", 1)
+    @Test fun shapeShiftDuo() = playThrough("shape_shift", 2)
+    @Test fun courierSolo() = playThrough("rooftop_courier", 1)
+    @Test fun courierDuo() = playThrough("rooftop_courier", 2)
+    @Test fun fogSolo() = playThrough("fog_painters", 1)
+    @Test fun fogDuo() = playThrough("fog_painters", 2)
+    @Test fun updraftSolo() = playThrough("updraft", 1)
+    @Test fun updraftDuo() = playThrough("updraft", 2)
+
+    /** Starts moving [early] seconds ahead and takes 0.4 s to get there; player 2 never moves. */
+    private fun courierRun(level: MotionGame.Level, size: Float, early: Float): List<MotionGame.PlayerScore> {
+        var amount = 0f
+        actor = { slot, cx, _ ->
+            if (slot == 1) stand(slot, cx) else {
+                val next = (shell.games[indexOf("rooftop_courier")] as RooftopCourier).nextDodge()?.takeIf { it.second < early }
+                amount = (amount + if (next != null) 0.08f else -0.08f).coerceIn(0f, 1f)
+                when (next?.first ?: lastDodge) {
+                    RooftopCourier.Dodge.LEFT -> stand(slot, cx, lean = -size * amount)
+                    RooftopCourier.Dodge.RIGHT -> stand(slot, cx, lean = size * amount)
+                    RooftopCourier.Dodge.DUCK -> stand(slot, cx, drop = size * amount)
+                    null -> stand(slot, cx)
+                }.also { if (next != null) lastDodge = next.first }
+            }
+        }
+        val g = startGame("rooftop_courier", level, players = 2)
+        run(14.0)
+        shoot("courier_bot")
+        finish(g)
+        return g.players
+    }
+    private var lastDodge: RooftopCourier.Dodge? = null
+
+    @Test
+    fun courierRewardsDodgingAndNothingElse() {
+        val (mover, still) = courierRun(MotionGame.Level.NORMAL, size = 0.8f, early = 0.8f)
+        assertTrue(mover.hits > 15 && mover.misses == 0)
+        assertEquals("standing still never clears anything", 0, still.hits)
+        assertTrue(still.misses > 15)
+    }
+
+    @Test
+    fun courierIgnoresSmallSwaysAndSurvivesPausing() {
+        val (sway, _) = courierRun(MotionGame.Level.NORMAL, size = 0.25f, early = 0.8f)
+        assertEquals(0, sway.hits)
+        press(Shell.Action.CONFIRM)
+        actor = { slot, cx, _ -> stand(slot, cx) }
+        run(6.0)
+        press(Shell.Action.MENU)
+        // They come back to a different spot; standing there is the new normal, not a lean.
+        people = listOf(0 to 0.2f, 1 to 0.8f)
+        press(Shell.Action.CONFIRM)
+        run(10.0)
+        assertTrue(shell.games[indexOf("rooftop_courier")].players.all { it.hits == 0 })
+    }
+
+    @Test
+    fun wipingClearsTheWindowAndStandingStillDoesNot() {
+        actor = { slot, cx, t ->
+            if (slot == 1) stand(slot, cx) else {
+                // Sweeps across while working down and back up.
+                val x = cx + (0.13 * Math.sin(t * 5)).toFloat()
+                val y = (0.42 - 0.05 + 0.2 * Math.sin(t * 0.9)).toFloat()
+                stand(slot, cx, elbows = 0f, leftHand = x to y, rightHand = x to y + 0.05f)
+            }
+        }
+        val g = startGame("fog_painters", MotionGame.Level.NORMAL, players = 2)
+        run(3.2)
+        run(3.0)
+        shoot("fog_bot")
+        finish(g)
+        assertTrue("pictures ${g.players[0].hits}", g.players[0].hits >= 4)
+        assertEquals(0, g.players[1].hits)
+        assertTrue((g as FogPainters).clearedShare(1) < 0.6f)
+    }
+
+    @Test
+    fun flappingClimbsAndArmsOutGlides() {
+        var style = "still"
+        actor = { slot, cx, t ->
+            when (style) {
+                "flap" -> stand(slot, cx, elbows = (0.8 * Math.sin(t * 7)).toFloat())
+                "glide" -> stand(slot, cx, elbows = 0f)
+                // Lowers and lifts the arms slowly: not a flap.
+                "slow" -> stand(slot, cx, elbows = (0.8 * Math.sin(t * 1.0)).toFloat())
+                else -> stand(slot, cx)
+            }
+        }
+        val g = startGame("updraft", MotionGame.Level.EASY) as Updraft
+        run(3.2)
+        run(2.0)
+        println("updraft fall: ${g.elapsed} s, ${g.altitude(0)}")
+        run(1.0)
+        assertEquals("falls to the ground without flapping", 0f, g.altitude(0), 0.01f)
+        style = "slow"
+        run(3.0)
+        assertTrue(g.altitude(0) < 0.1f)
+        style = "flap"
+        run(3.0)
+        val top = g.altitude(0)
+        assertTrue("climbed to $top", top > 0.6f)
+        shoot("updraft_bot")
+        style = "glide"
+        run(1.5)
+        assertTrue("gliding from $top to ${g.altitude(0)}", g.altitude(0) > top - 0.3f)
+        style = "still"
+        run(6.0)
+        assertEquals(0f, g.altitude(0), 0.01f)
+    }
+
+    /** Flaps when the next seed is higher, glides or drops otherwise, and leans toward it; no robot timing. */
+    @Test
+    fun aFlyerWhoSteersCollectsMostSeeds() {
+        for (level in MotionGame.Level.entries) {
+            var lean = 0f
+            actor = { slot, cx, t ->
+                val sky = shell.games[indexOf("updraft")] as Updraft
+                val (x, y) = sky.nearestSeed(slot) ?: (0f to sky.altitude(slot))
+                val dy = y - sky.altitude(slot)
+                lean += (x * 0.8f - lean).coerceIn(-0.06f, 0.06f)
+                val elbows = when { dy > 0.03f -> 0.8 * Math.sin(t * 6); dy > -0.15f -> 0.0; else -> -1.0 }
+                stand(slot, cx, lean = lean, elbows = elbows.toFloat())
+            }
+            // After a round, the menu comes back with the same game selected.
+            val g = if (level == MotionGame.Level.EASY) startGame("updraft", level) else {
+                host.level = level
+                press(Shell.Action.BACK, Shell.Action.CONFIRM, Shell.Action.CONFIRM)
+                shell.games[indexOf("updraft")]
+            }
+            finish(g)
+            assertTrue("$level: ${g.players[0].hits}", g.players[0].hits >= 15)
+        }
+    }
+
+    /** Points a raised right hand at a screen position, by hand the way a player would. */
+    private fun pointAt(px: Float, py: Float) {
+        // The body's size as the pointer sees it: here the torso is the larger measure.
+        val size = 0.23f * 0.65f
+        val x = (px / W - 0.5f) * 2f * HandPointer.SIDE * size
+        val y = py / H * (HandPointer.UP + HandPointer.DOWN) * size - HandPointer.UP * size
+        actor = { slot, cx, _ -> stand(slot, cx, rightHand = cx + x / ASPECT to 0.42f + y) }
+    }
+
+    /** Aims at every button on this screen in turn, without holding long enough to press. */
+    private fun assertEveryButtonReachable(name: String) {
+        run(1.2)
+        val all = shell.buttonCenters()
+        assertTrue(name, all.isNotEmpty())
+        for ((id, at) in all) {
+            pointAt(at.first, at.second)
+            run(0.7)
+            assertEquals("$name button $id", id, shell.hovered)
+        }
+        actor = { slot, cx, _ -> stand(slot, cx) }
+        run(0.6)
+        assertEquals("$name: hanging hands point at nothing", null, shell.hovered)
+    }
+
+    private fun holdOn(button: Int) {
+        val at = shell.buttonCenters().getValue(button)
+        pointAt(at.first, at.second)
+        repeat((2.6 * FPS).toInt()) {
+            step(draw = false)
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+        }
+        actor = { slot, cx, _ -> stand(slot, cx) }
+        run(0.5)
+    }
+
+    @Test
+    fun everyButtonCanBePressedByHand() {
+        actor = { slot, cx, _ -> stand(slot, cx) }
+        assertEveryButtonReachable("home")
+        press(Shell.Action.ALT)
+        assertEveryButtonReachable("scores")
+        press(Shell.Action.BACK, Shell.Action.MENU)
+        assertEveryButtonReachable("settings")
+        press(Shell.Action.BACK)
+        run(1.0)
+        holdOn(2)
+        assertEveryButtonReachable("lobby")
+        shoot("hand_lobby")
+        holdOn(103)
+        val g = shell.games[2]
+        assertEquals(MotionGame.Phase.COUNTDOWN, g.phase)
+        run(4.0)
+        press(Shell.Action.MENU)
+        assertEveryButtonReachable("pause")
+        run(1.0)
+        holdOn(300)
+        assertFalse(g.paused)
+        playOut(g)
+        assertEveryButtonReachable("results")
+        run(1.0)
+        holdOn(304)
+        assertEquals(MotionGame.Phase.IDLE, g.phase)
+    }
+
+    @Test
+    fun holdingOnPressesOnlyOnce() {
+        actor = { slot, cx, _ -> stand(slot, cx) }
+        press(Shell.Action.MENU)
+        run(1.0)
+        host.settingPresses = 0
+        val at = shell.buttonCenters().getValue(3)
+        pointAt(at.first, at.second)
+        repeat(8 * FPS) {
+            step(draw = false)
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+        }
+        assertEquals(1, host.settingPresses)
+    }
 
     /**
      * A person, not a robot: swings late or early, misses the middle, is seen 80 ms late at 30 fps, and
@@ -214,21 +476,21 @@ class ScreensTest {
 
     @Test
     fun aStrangerInViewNeverJoinsAOnePlayerGame() {
-        openGame(3)
+        openGame(indexOf("pop_pads"))
         press(Shell.Action.CONFIRM)
         run(5.0)
         people = listOf(0 to 0.4f, 1 to 0.8f)
         run(5.0)
-        assertEquals(1, shell.games[3].players.size)
+        assertEquals(1, shell.games[indexOf("pop_pads")].players.size)
     }
 
     @Test
     fun roundWaitsForEveryoneAndFreezesWhenNobodyIsInView() {
         host.players = 2
         people = listOf(0 to 0.3f)
-        openGame(2)
+        openGame(indexOf("keeper"))
         press(Shell.Action.CONFIRM)
-        val g = shell.games[2]
+        val g = shell.games[indexOf("keeper")]
         run(6.0)
         assertEquals(MotionGame.Phase.COUNTDOWN, g.phase)
         shoot("waiting")
@@ -303,5 +565,10 @@ class ScreensTest {
         const val W = 1920
         const val H = 1080
         const val FPS = 60
+        const val ASPECT = W.toFloat() / H
+        /** Shoulder width of the simulated body, as a share of the picture's width. */
+        const val SHOULDERS = 0.08f
+        /** Flailing arms alone cannot score here; these have players of their own below. */
+        val NEEDS_AIM = setOf("shape_shift", "rooftop_courier")
     }
 }

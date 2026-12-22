@@ -196,9 +196,10 @@ class MainActivity : ComponentActivity(), Shell.Host {
         view.statusMessage = LOADING
         trackerConfig = TrackerConfig(
             model = PoseModel.LIGHTNING,
-            processor = if (guard.mode >= StartMode.NO_GPU) Processor.CPU else settings.processor,
+            processor = if (guard.mode >= StartMode.NO_GPU) Processor.CPU else settings.twoPlayerMode.processor(settings.processor),
             smoothing = settings.smoothing,
             allowInt8 = guard.mode < StartMode.BASIC,
+            twoPlayerMode = settings.twoPlayerMode,
             generation = ++trackerGeneration,
         )
     }
@@ -296,6 +297,10 @@ class MainActivity : ComponentActivity(), Shell.Host {
         },
         Shell.SettingRow("Processor", settings.processor.name.lowercase().replaceFirstChar { it.uppercase() }) { d ->
             settings.processor = Processor.values().asList().step(settings.processor, d)
+            rebuildTracker()
+        },
+        Shell.SettingRow("Two-player tracking", settings.twoPlayerMode.label) { d ->
+            settings.twoPlayerMode = TwoPlayerMode.values().asList().step(settings.twoPlayerMode, d)
             rebuildTracker()
         },
         Shell.SettingRow("Smoothing", onOff(settings.smoothing)) {

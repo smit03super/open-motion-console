@@ -4,11 +4,14 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.RectF
 import android.os.Handler
+import dev.openmotion.console.games.FogPainters
 import dev.openmotion.console.games.Keeper
 import dev.openmotion.console.games.LanternSlash
 import dev.openmotion.console.games.PopPads
 import dev.openmotion.console.games.PulseBlades
+import dev.openmotion.console.games.RooftopCourier
 import dev.openmotion.console.games.ShapeShift
+import dev.openmotion.console.games.Updraft
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -47,7 +50,10 @@ class Shell(
 
     private enum class Screen { HOME, LOBBY, RENAME, SETTINGS, SCORES, GAME }
 
-    val games: List<MotionGame> = listOf(PulseBlades(), LanternSlash(), Keeper(), PopPads(), ShapeShift())
+    val games: List<MotionGame> = listOf(
+        PulseBlades(), RooftopCourier(), Updraft(), FogPainters(),
+        LanternSlash(), Keeper(), PopPads(), ShapeShift(),
+    )
         .onEach { it.audio = audio }
 
     private var screen = Screen.HOME
@@ -75,10 +81,9 @@ class Shell(
     private var hoverSeenNanos = 0L
     private var hoverBlockedUntil = 0L
     private var hoverProgress = 0f
-    private val cursorX = FloatArray(MotionGame.MAX_SLOTS * 2)
-    private val cursorY = FloatArray(MotionGame.MAX_SLOTS * 2)
-    private val cursorSlot = IntArray(MotionGame.MAX_SLOTS * 2)
-    private var cursorCount = 0
+    /** Pressed by hand and not left since: holding on must not press it again. */
+    private var hoverSpent = NO_BUTTON
+    private val pointer = HandPointer()
 
     /** Eased 0..1 focus amount per game card. */
     private val cardGlow = FloatArray(games.size)
@@ -210,6 +215,7 @@ class Shell(
         screen = s
         this.focus = focus
         screenSince = now
+        hoverSpent = NO_BUTTON
         blockHover()
     }
 
@@ -219,6 +225,7 @@ class Shell(
     }
 
     private fun openPause() {
+        hoverSpent = NO_BUTTON
         pauseOpen = true
         focus = ID_RESUME
         blockHover()
@@ -389,6 +396,7 @@ class Shell(
         resultsGame = g
         resultsRound = g.round
         focus = ID_RESTART
+        hoverSpent = NO_BUTTON
         blockHover()
         val time = System.currentTimeMillis()
         resultEntries = g.players.map { Scoreboard.Entry(it.score, time, it.slot, g.resultDetail(it), it.name) }
@@ -453,34 +461,36 @@ class Shell(
         textButton(c, art, ID_SCORES, "Scores  \u25B3", w - u * 55f, u * 6f, w - u * 32f, u * 14f)
         textButton(c, art, ID_SETTINGS, "Settings  \u2630", w - u * 29f, u * 6f, w - u * 5f, u * 14f)
 
-        val n = games.size
         val gap = u * 3f
-        val cw = minOf((w - u * 10f - gap * (n - 1)) / n, u * 42f)
-        val ch = minOf(cw * 1.75f, u * 58f)
-        var x = (w - cw * n - gap * (n - 1)) / 2f
-        val top = u * 27f
-        for (i in 0 until n) {
+        val top = u * 23f
+        val rows = (games.size + HOME_COLUMNS - 1) / HOME_COLUMNS
+        val cw = minOf((w - u * 10f - gap * (HOME_COLUMNS - 1)) / HOME_COLUMNS, u * 48f)
+        val ch = (h - top - u * 8f - gap * (rows - 1)) / rows
+        val left = (w - cw * HOME_COLUMNS - gap * (HOME_COLUMNS - 1)) / 2f
+        val iconSize = minOf(ch * 0.55f, cw * 0.6f)
+        for (i in games.indices) {
             val g = games[i]
             cardGlow[i] += ((if (lit(i)) 1f else 0f) - cardGlow[i]) * (dt * 14f).coerceAtMost(1f)
             val k = cardGlow[i]
-            val r = button(i, x, top, x + cw, top + ch)
-            val grow = u * 1.6f * k
+            val x = left + (i % HOME_COLUMNS) * (cw + gap)
+            val y = top + (i / HOME_COLUMNS) * (ch + gap)
+            val r = button(i, x, y, x + cw, y + ch)
+            val grow = u * 1.2f * k
             val l = r.left - grow
             val t = r.top - grow
             val rt = r.right + grow
             val b = r.bottom + grow
             art.gradient(c, l, t, rt, b, Art.mix(NIGHT, g.theme, 0.55f), Art.mix(NIGHT, g.theme, 0.12f), u * 3f)
             if (k > 0.02f) art.outline(c, l, t, rt, b, Art.withAlpha(Color.WHITE, (255 * k).toInt()), u * 0.6f, u * 3f)
-            g.drawIcon(c, art, r.centerX(), t + cw * 0.52f, cw * 0.72f, if (lit(i)) now % ICON_LOOP_NANOS / 1e9f else 0f)
-            art.center(c, g.title, r.centerX(), r.bottom - u * 14.5f, art.fit(g.title, cw * 0.86f, u * 4.2f), Color.WHITE)
-            art.center(c, g.tagline, r.centerX(), r.bottom - u * 10f, art.fit(g.tagline, cw * 0.88f, u * 2.5f, bold = false), Art.SOFT, bold = false)
+            g.drawIcon(c, art, r.centerX(), r.top + u * 1.5f + iconSize * 0.5f, iconSize, if (lit(i)) now % ICON_LOOP_NANOS / 1e9f else 0f)
+            art.center(c, g.title, r.centerX(), r.bottom - u * 10.2f, art.fit(g.title, cw * 0.86f, u * 4f), Color.WHITE)
+            art.center(c, g.tagline, r.centerX(), r.bottom - u * 6.6f, art.fit(g.tagline, cw * 0.9f, u * 2.4f, bold = false), Art.SOFT, bold = false)
             val best = scoreboard.top(g.id).firstOrNull()
             val line = if (best != null) "${best.name}  ${best.score}" else "No score yet"
-            art.center(c, line, r.centerX(), r.bottom - u * 4f, art.fit(line, cw * 0.86f, u * 3f), if (best != null) Art.ACCENT else Art.MUTED)
+            art.center(c, line, r.centerX(), r.bottom - u * 2.2f, art.fit(line, cw * 0.86f, u * 2.7f), if (best != null) Art.ACCENT else Art.MUTED)
             dwell(c, art, i, rt - u * 4f, t + u * 4f)
-            x += cw + gap
         }
-        hint(c, art, "D-pad to choose    \u2715 select    or raise a hand and hold it on a card")
+        hint(c, art, "D-pad to choose    \u2715 select    or raise a hand and hold the pointer on a button")
     }
 
     // ---- Lobby ----
@@ -592,24 +602,25 @@ class Shell(
         backdrop(c, art, g.theme, 230)
         art.left(c, "High scores", u * 5f, u * 11f, u * 6f, Color.WHITE)
         textButton(c, art, ID_BACK, "\u25CB  Back", w - u * 25f, u * 5f, w - u * 5f, u * 12f)
-        val tabW = (w - u * 10f) / games.size
+        val tabW = (w - u * 10f) / HOME_COLUMNS
         for (i in games.indices) {
-            val l = u * 5f + i * tabW
-            textButton(c, art, ID_TAB + i, games[i].title, l + u * 0.6f, u * 16f, l + tabW - u * 0.6f, u * 23f, chosen = i == gameIndex)
+            val l = u * 5f + (i % HOME_COLUMNS) * tabW
+            val t = u * 14.5f + (i / HOME_COLUMNS) * u * 6.6f
+            textButton(c, art, ID_TAB + i, games[i].title, l + u * 0.6f, t, l + tabW - u * 0.6f, t + u * 5.8f, chosen = i == gameIndex)
         }
         val l = u * 9f
         val r = w - u * 9f
         val bottom = h - u * 8f
-        art.panel(c, u * 5f, u * 26f, w - u * 5f, bottom)
+        art.panel(c, u * 5f, u * 29f, w - u * 5f, bottom)
         val list = scoreboard.top(g.id)
         if (list.isEmpty()) {
             art.center(c, "No scores yet. Go set one!", w / 2f, u * 58f, u * 4.4f, Color.WHITE)
         } else {
             val plays = scoreboard.plays(g.id)
-            art.left(c, if (plays == 1) "1 round played" else "$plays rounds played", l, u * 31.5f, u * 2.8f, Art.MUTED, bold = false)
+            art.left(c, if (plays == 1) "1 round played" else "$plays rounds played", l, u * 33.5f, u * 2.8f, Art.MUTED, bold = false)
         }
-        val rowH = minOf(u * 5.4f, (bottom - u * 36f) / Scoreboard.KEEP)
-        var y = u * 34f + rowH
+        val rowH = minOf(u * 5.4f, (bottom - u * 38f) / Scoreboard.KEEP)
+        var y = u * 36f + rowH
         list.forEachIndexed { i, e ->
             val color = if (i == 0) Art.ACCENT else Color.WHITE
             art.left(c, "${i + 1}", l, y, rowH * 0.68f, color)
@@ -684,17 +695,15 @@ class Shell(
 
     // ---- Hand hover ----
 
-    /** Raised hands act as cursors; holding one over a button for [DWELL_NANOS] presses it. */
+    /** Raised hands point (see [HandPointer]); holding one on a button for [DWELL_NANOS] presses it. */
     private fun updateHover(c: Canvas, art: Art, pose: PoseFrame?, map: CameraMap) {
-        cursorCount = 0
-        pose?.players?.forEach { addCursors(it, map) }
-        var over = NO_BUTTON
-        for (k in 0 until cursorCount) {
-            for (i in 0 until buttonCount) {
-                if (over == NO_BUTTON && buttons[i].rect.contains(cursorX[k], cursorY[k])) over = buttons[i].id
-            }
+        pointer.update(pose, map, now)
+        var target = NO_BUTTON
+        for (slot in 0 until MotionGame.MAX_SLOTS) {
+            if (target == NO_BUTTON && pointer.active(slot)) target = buttonAt(pointer.x(slot) * w, pointer.y(slot) * h)
         }
-        if (now < hoverBlockedUntil) over = NO_BUTTON
+        if (target != hoverSpent) hoverSpent = NO_BUTTON
+        val over = if (now < hoverBlockedUntil || target == hoverSpent) NO_BUTTON else target
         if (over == hoverId) {
             hoverSeenNanos = now
         } else if (over != NO_BUTTON || now - hoverSeenNanos > HOVER_GRACE_NANOS) {
@@ -709,35 +718,45 @@ class Shell(
             val id = hoverId
             val from = screen
             blockHover()
+            hoverSpent = id
             // Presses run on the UI thread like any other input (settings may touch the camera).
             ui.post { synchronized(this) { if (screen == from) press(id) } }
         }
-        for (k in 0 until cursorCount) {
-            art.fill.color = Art.withAlpha(Color.WHITE, 80)
-            c.drawCircle(cursorX[k], cursorY[k], art.u(3.4f), art.fill)
-            art.fill.color = Art.playerColor(cursorSlot[k])
-            c.drawCircle(cursorX[k], cursorY[k], art.u(1.7f), art.fill)
+        for (slot in 0 until MotionGame.MAX_SLOTS) {
+            if (!pointer.active(slot)) continue
+            val x = pointer.x(slot) * w
+            val y = pointer.y(slot) * h
+            art.fill.color = Art.withAlpha(INK, 170)
+            c.drawCircle(x, y, art.u(3.6f), art.fill)
+            art.progressRing(c, x, y, art.u(3f), hoverProgress, Art.GOOD, art.u(0.9f))
+            art.fill.color = Art.playerColor(slot)
+            c.drawCircle(x, y, art.u(1.5f), art.fill)
         }
     }
 
-    /** Hands held above the middle of the torso. */
-    private fun addCursors(p: PlayerPose, map: CameraMap) {
-        val j = p.joints
-        val ls = j[PoseTopology.LEFT_SHOULDER]
-        val rs = j[PoseTopology.RIGHT_SHOULDER]
-        val lh = j[PoseTopology.LEFT_HIP]
-        val rh = j[PoseTopology.RIGHT_HIP]
-        if (ls.visibility < MIN_SEEN || rs.visibility < MIN_SEEN) return
-        val shoulderY = (ls.y + rs.y) / 2f
-        val hipY = if (lh.visibility >= MIN_SEEN && rh.visibility >= MIN_SEEN) (lh.y + rh.y) / 2f else shoulderY + 0.25f
-        for (side in 0..1) {
-            val hand = j[if (side == 0) PoseTopology.LEFT_HAND else PoseTopology.RIGHT_HAND]
-            if (hand.visibility < MIN_SEEN || hand.y > (shoulderY + hipY) / 2f || cursorCount == cursorX.size) continue
-            cursorX[cursorCount] = map.x(hand.x) * h
-            cursorY[cursorCount] = map.y(hand.y) * h
-            cursorSlot[cursorCount++] = p.slot
+    /** The button under a hand, or the nearest one just beside it. The one already held is stickier. */
+    private fun buttonAt(x: Float, y: Float): Int {
+        var best = NO_BUTTON
+        var bestDistance = h * SNAP
+        for (i in 0 until buttonCount) {
+            val b = buttons[i]
+            val dx = maxOf(b.rect.left - x, x - b.rect.right, 0f)
+            val dy = maxOf(b.rect.top - y, y - b.rect.bottom, 0f)
+            val distance = maxOf(dx, dy) - if (b.id == hoverId) h * STICKY else 0f
+            if (distance < bestDistance) {
+                bestDistance = distance
+                best = b.id
+            }
         }
+        return best
     }
+
+    /** For tests: the middle of every button on screen, by id, and the one a hand is on. */
+    @Synchronized
+    internal fun buttonCenters(): Map<Int, Pair<Float, Float>> =
+        (0 until buttonCount).associate { buttons[it].id to (buttons[it].rect.centerX() to buttons[it].rect.centerY()) }
+
+    internal val hovered: Int? @Synchronized get() = hoverId.takeIf { it != NO_BUTTON }
 
     private companion object {
         const val NO_BUTTON = Int.MIN_VALUE
@@ -766,7 +785,10 @@ class Shell(
         const val FADE_S = 0.2f
         /** Icon time restarts every 10 minutes, so it stays precise as a Float. */
         const val ICON_LOOP_NANOS = 600_000_000_000L
-        const val MIN_SEEN = 0.3f
+        /** How far beside a button a hand still counts, and how much more it takes to leave one; shares of the height. */
+        const val SNAP = 0.02f
+        const val STICKY = 0.01f
+        const val HOME_COLUMNS = 4
         val NIGHT = Color.rgb(9, 11, 30)
         val INK = Color.rgb(16, 18, 40)
         val LEVELS = MotionGame.Level.values()

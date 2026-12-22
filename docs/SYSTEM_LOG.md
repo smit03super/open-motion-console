@@ -415,3 +415,66 @@ dialog could be shown, and no test launched the activity.
 
 **Open issues**: since builds 9 to 19 could not open, nothing added in them has been seen working on a device. Earlier
 notes that treat reports as coming from builds 9 to 11 are doubtful. `main` still has the bug until this is merged.
+
+---
+
+## 2026-12-22: Second stage of pose model training
+
+**Builds 20 and 21** (launch fix; 21 is the same code from `main` after PR #8): CI passed. No device report yet.
+
+**Changed**: both files in `models/` replaced by the second training stage: 51,340 people, with dim, grainy and
+low-resolution pictures added, starting from the first stage. Planned for 105 minutes; a container restart ended it after
+90. The shipped weights are the best checkpoint, from minute 80; scores were flat after it.
+
+**Test** (same 2,336 unseen people, joints within 20% of torso length), stock -> first stage -> second stage:
+
+| | wrists, GPU file | all joints, GPU file | wrists, CPU file | all joints, CPU file |
+|---|---|---|---|---|
+| sharp | 70.7 -> 70.9 -> 71.1 | 79.3 -> 81.4 -> 81.9 | 66.7 -> 65.9 -> 65.1 | 77.2 -> 78.9 -> 78.8 |
+| smeared | 34.8 -> 66.8 -> 69.9 | 70.1 -> 78.9 -> 80.2 | 33.4 -> 62.3 -> 63.8 | 68.4 -> 76.8 -> 77.3 |
+| swung around the elbow | 39.4 -> 62.8 -> 65.2 | 70.7 -> 78.3 -> 79.3 | 37.0 -> 59.2 -> 59.3 | 69.1 -> 75.8 -> 76.3 |
+| dim and grainy | 38.6 -> 56.8 -> 61.8 | 54.1 -> 72.9 -> 76.5 | 35.6 -> 50.5 -> 54.2 | 51.5 -> 69.1 -> 72.1 |
+
+**Open issues**: the CPU file loses 1.6 points on wrists in sharp pictures against stock; its 8-bit rounding is the
+likely limit, not the training. Blur and dim light are simulated; nothing here has been tried on the S8.
+
+---
+
+## 2026-12-22: Two-player tracking setting
+
+**Build 22** (second training stage): CI passed. No device report yet.
+
+**User ideas**: load one model on the GPU and feed it the players alternately; keep the GPU for video work and move the
+rest to the CPU. The first already existed as a fallback. Game logic, crop resizing, smoothing and sound already run on
+the CPU; player 2's pose pass is the only sizeable tracking work that can move between the two.
+
+**Changed**: "Two-player tracking" setting: Auto (as before), GPU + CPU, GPU only, GPU taking turns. The fixed choices
+skip the benchmark and never switch by themselves.
+
+**Next**: make the best one the default from play tests on the S8. GPU only gives player 2 the more accurate model
+(wrists in sharp pictures 71.1 against 65.1).
+
+---
+
+## 2026-12-22: Three new games, hand pointer for every button
+
+**Build 23** (two-player tracking setting): CI passed. No device report yet.
+
+**Research**: an agent triaged competitors' motion games against this hardware. Built its top three, original names and art:
+- **Rooftop Courier** (from dodge runners): lean and duck past obstacles seen 3 s ahead, grab parcels. Shoulders only.
+- **Fog Painters** (from window wiping): forearms wipe fog off a picture; no timing windows.
+- **Updraft** (from flap-to-fly): downstrokes lift, arms out glide, leaning steers.
+Next on that list: Patch Crew (hold several spots at once), Longbow Fair (draw a bow). Ruled out: boxing, tennis, bowling,
+licensed-song dancing.
+
+**Changed**
+- Home screen is a grid of four columns; score tabs likewise.
+- Hand hover: the pointer used to sit on the hand in the camera picture and needed a hand above mid-torso, so low buttons
+  (START, Play again, the last settings) could not be reached. `HandPointer` fixes that. A press now needs the hand to
+  leave the button before it can press again.
+
+**Language question**: no rewrite. Tracking already runs in native TensorFlow Lite and on the GPU; Kotlin only does the
+light work around it. Move single hot spots to C++ only if device timings show one.
+
+**Checks**: simulated players dodge, wipe, fly and press every button on six screens by hand. Difficulty and feel on the
+S8 are unknown.
