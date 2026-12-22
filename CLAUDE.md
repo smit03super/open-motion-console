@@ -33,6 +33,9 @@ device test results the user reported, decisions made, and open issues. Read it 
   (`Shell.Host.trackPlayers`), menus track one person. MoveNet's 17 keypoints map into 33 points.
 - `CpuDelegate` + `app/src/main/cpp/cpu_delegate.c`: TensorFlow Lite's Java library ignores the thread count on its fast CPU
   path (2.16.1 to at least LiteRT 1.4.1), so we create that delegate ourselves. Needs the NDK and CMake versions in `app/build.gradle.kts`.
+- The GPU takes 97 of the model's 145 real steps, every convolution among them; the CPU turns the heatmaps into joints (about 0.35 ms
+  on a PC core). `TfliteLog` copies TensorFlow Lite's own report (OpenCL or slower OpenGL) into the shared log.
+- Measured once per version: CPU threads, int8 or float16 on the CPU, and 2 or 3 threads for the second player's engine.
 - Changing tracking settings keeps the loaded GPU model (`MoveNetTracker.reconfigure`); reloading it takes 4-6 s on the S8.
 - `PlayLog` writes fps, model time, delays, battery temperature and free RAM to the shared log every 5 s of play.
 - Games aim with `LEFT_HAND`/`RIGHT_HAND` (estimated beyond the wrist from the forearm), not the wrist.

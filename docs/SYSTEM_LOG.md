@@ -517,3 +517,24 @@ change reloaded the model for 4-6 s.
   it is on `main`, and GitHub pauses schedules after 60 days without repository activity.
 
 **Not tested**: a real install from inside the app needs a device and two builds that have the updater.
+
+---
+
+## 2026-12-22: Games review, GPU check, last tuning
+
+**Build 27** (updater): CI passed, published as a prerelease. No device report.
+
+**Games** (reviewed and changed by an agent with simulated players: competent, clumsy, idle, flailing)
+- Fixed: Pulse Blades and Rooftop Courier crashed in narrow windows; Keeper counted late camera pictures as goals; Fog Painters
+  windows could be out of reach; a pause in Courier spoiled later dodges; absent players were charged misses; hanging arms passed
+  a Shape Shift pose.
+- Standing still now earns almost nothing and waving earns less in most games. New: red X traps in Pop Pads, gold lanterns, a moth and three
+  pictures in Fog Painters. Pulse Blades wants a real swipe (gentler on Easy). Old high scores are not comparable.
+- Still open: waving scores well in Fog Painters on Easy; Courier has only three dodges; two-player balance was not re-measured.
+
+**GPU check** (Android 9 x86 runtime on the build machine, no real GPU)
+- Our options reach the GPU library (read from its machine code), unlike the CPU's thread count.
+- It accepts every convolution. What stays on the CPU costs little, so the model was not cut differently.
+- Unknown: whether the S8 uses OpenCL or OpenGL. The log now says so ("GPU setup").
+
+**Tuning**: the app now also measures float16 against int8 on the CPU, and 2 against 3 threads beside the GPU.

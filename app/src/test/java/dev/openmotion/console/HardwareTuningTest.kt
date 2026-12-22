@@ -148,4 +148,16 @@ class HardwareTuningTest {
         assertEquals(Processor.GPU, TwoPlayerMode.SHARED.processor(Processor.AUTO))
         assertEquals(Processor.CPU, TwoPlayerMode.SHARED.processor(Processor.CPU))
     }
+
+    @Test
+    fun gpuSetupLinesAreFoundInTheSystemLog() {
+        val log = sequenceOf(
+            "Created TensorFlow Lite delegate for GPU.", "Can not open OpenCL library on this device - x", "Falling back to OpenGL",
+            "Initialized OpenGL-based API.", "Replacing 97 out of 297 node(s) with delegate (TfLiteGpuDelegateV2) node, yielding 3 partitions.",
+            "Initialized OpenCL-based API.",
+        )
+        val found = TfliteLog.pick(log)
+        assertEquals(4, found.size)
+        assertTrue("the latest wins", "Initialized OpenCL-based API." in found)
+    }
 }

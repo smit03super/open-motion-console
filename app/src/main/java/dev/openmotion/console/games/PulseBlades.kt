@@ -74,7 +74,7 @@ class PulseBlades : MotionGame(
     private var early = 0.28f
     private val lastCut = FloatArray(MAX_SLOTS * 2)
 
-    override val minSwipeSpeed: Float get() = if (level == Level.HARD) 0.9f else 0.6f
+    override val minSwipeSpeed: Float get() = when (level) { Level.EASY -> 0.4f; Level.NORMAL -> 0.6f; Level.HARD -> 0.9f }
     override val ticksAtEnd get() = false
 
     override fun onRoundStart() {

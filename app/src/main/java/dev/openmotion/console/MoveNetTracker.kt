@@ -65,6 +65,8 @@ class MoveNetTracker(private val context: Context, config: TrackerConfig) : Clos
     private val modelBuffers = HashMap<String, ByteBuffer>()
     /** Cleared when the int8 model proves unusable on this device, so the CPU falls back to float16. */
     @Volatile private var int8Usable = config.allowInt8
+    /** Cleared where the CPU runs the more accurate float16 model just as fast. */
+    @Volatile private var int8Wins = true
     /** Whose keypoints this frame updated, and what to repeat for the other one. */
     private val fresh = BooleanArray(MAX_PLAYERS)
     private val lastPoses = arrayOfNulls<PlayerPose>(MAX_PLAYERS)
@@ -206,8 +208,10 @@ class MoveNetTracker(private val context: Context, config: TrackerConfig) : Clos
                 r.run()
             }, "pose-second")
         }
-        private var pending: Future<Engine>? = null
+        private var pending: Future<Candidates>? = null
         private var second: Engine? = null
+        /** A second engine crashed: do not try another. */
+        private var broken = false
         private val key = "${model.name}_pair_$primaryKind"
         var label = "$primaryLabel x2 in turn"
             private set
@@ -215,8 +219,13 @@ class MoveNetTracker(private val context: Context, config: TrackerConfig) : Clos
 
         init {
             // Until the second engine is ready, both players share the first one.
-            if (config.twoPlayerMode.wantsSecondEngine(TrackerTuning.loadFlag(context, key))) {
-                pending = worker.submit<Engine> { build(gpu = false, threads = SECOND_THREADS) }
+            val threads = TrackerTuning.loadThreads(context, key)
+            if (config.twoPlayerMode.wantsSecondEngine(threads?.let { it > 0 })) {
+                pending = worker.submit<Candidates> {
+                    // Not measured yet, or measured as too slow but wanted anyway: try each.
+                    val choices = if (threads != null && threads > 0) intArrayOf(threads) else SECOND_THREADS
+                    Candidates(choices, choices.map { build(gpu = false, threads = it) })
+                }
             }
         }
 
@@ -240,24 +249,34 @@ class MoveNetTracker(private val context: Context, config: TrackerConfig) : Clos
             }
         }
 
-        /** Second engine finished loading: keep it unless it is clearly slower than sharing the first one. */
-        private fun adopt(ready: Future<Engine>) {
+        /** Second engine finished loading: keep the fastest unless sharing the first one is clearly faster still. */
+        private fun adopt(ready: Future<Candidates>) {
             pending = null
-            val engine = runCatching { ready.get() }
+            val loaded = runCatching { ready.get() }
                 .onFailure { AppLog.w("Second pose engine unavailable; players share one", it) }
                 .getOrNull() ?: return
-            val wins = config.twoPlayerMode == TwoPlayerMode.SPLIT || TrackerTuning.loadFlag(context, key) ?: run {
+            var best = 0
+            var wins = true
+            if (loaded.engines.size > 1) {
                 val inTurn = median { first.invokeBlank(); first.invokeBlank() }
-                val together = median { parallel(engine, { first.invokeBlank() }, { engine.invokeBlank() }) }
-                AppLog.i("Two players: in turn %.1f ms, together %.1f ms".format(inTurn, together))
-                (together < inTurn * PARALLEL_ALLOWANCE).also { TrackerTuning.saveFlag(context, key, it) }
+                val together = loaded.engines.map { e -> median { parallel(e, { first.invokeBlank() }, { e.invokeBlank() }) } }
+                if (broken) {
+                    loaded.engines.forEach { spare -> worker.execute { spare.close() } }
+                    return
+                }
+                best = together.indices.minBy { together[it] }
+                wins = together[best] < inTurn * PARALLEL_ALLOWANCE
+                AppLog.i(
+                    "Two players: in turn %.1f ms, together ".format(inTurn) +
+                        together.indices.joinToString { "%.1f ms with ${loaded.engines[it].kind} x${loaded.threads[it]}".format(together[it]) },
+                )
+                TrackerTuning.saveThreads(context, key, if (wins) loaded.threads[best] else 0)
             }
-            if (wins) {
-                second = engine
-                label = "$primaryLabel + ${engine.kind} x$SECOND_THREADS"
-            } else {
-                worker.execute { engine.close() }
+            if (wins || config.twoPlayerMode == TwoPlayerMode.SPLIT) {
+                second = loaded.engines[best]
+                label = "$primaryLabel + ${loaded.engines[best].kind} x${loaded.threads[best]}"
             }
+            loaded.engines.filter { it !== second }.forEach { spare -> worker.execute { spare.close() } }
         }
 
         private fun parallel(other: Engine, mine: () -> Unit, theirs: () -> Unit) {
@@ -270,6 +289,7 @@ class MoveNetTracker(private val context: Context, config: TrackerConfig) : Clos
                     job.get()
                 } catch (e: ExecutionException) {
                     AppLog.e("Second pose engine failed; players share one from now on", e.cause ?: e)
+                    broken = true
                     second = null
                     label = "$primaryLabel x2 in turn"
                     worker.execute { other.close() }
@@ -282,11 +302,14 @@ class MoveNetTracker(private val context: Context, config: TrackerConfig) : Clos
             val engine = second
             worker.execute {
                 engine?.close()
-                if (loading != null) runCatching { loading.get().close() }
+                if (loading != null) runCatching { loading.get().engines.forEach { it.close() } }
             }
             worker.shutdown()
         }
     }
+
+    /** Second engines to choose from, one per thread count. */
+    private class Candidates(val threads: IntArray, val engines: List<Engine>)
 
     // ---- Engine setup and tuning ----
 
@@ -295,6 +318,7 @@ class MoveNetTracker(private val context: Context, config: TrackerConfig) : Clos
         val cpuOnly = config.processor == Processor.CPU
         val key = tuningKey(config)
         val tuning = TrackerTuning.load(context, key) ?: tune(cpuOnly).also { TrackerTuning.save(context, key, it) }
+        int8Wins = tuning.int8Wins
         val wantGpu = when (config.processor) {
             Processor.CPU -> false
             Processor.GPU -> true
@@ -305,6 +329,7 @@ class MoveNetTracker(private val context: Context, config: TrackerConfig) : Clos
                 .onFailure { AppLog.w("GPU delegate unavailable, using CPU", it) }
                 .getOrNull()
             if (gpu != null) {
+                TfliteLog.reportGpu()
                 primaryKind = "GPU"
                 primaryOnGpu = true
                 return gpu
@@ -332,21 +357,30 @@ class MoveNetTracker(private val context: Context, config: TrackerConfig) : Clos
                 bestThreads = t
             }
         }
+        if (int8Usable) {
+            val floatMs = buildFrom(model.asset, gpu = false, threads = bestThreads, kind = "CPU").use { e -> median { e.invokeBlank() } }
+            report.append(", float16 x$bestThreads %.1f ms".format(floatMs))
+            if (floatMs < bestCpu * FLOAT_ALLOWANCE) {
+                int8Wins = false
+                bestCpu = floatMs
+            }
+        }
         val gpuMs = if (cpuOnly) Double.MAX_VALUE else runCatching { build(gpu = true, threads = 1).use { e -> median { e.invokeBlank() } } }
             .onFailure { AppLog.w("GPU benchmark failed", it) }
             .getOrDefault(Double.MAX_VALUE)
         report.append(if (gpuMs < Double.MAX_VALUE) ", GPU %.1f ms".format(gpuMs) else if (cpuOnly) ", GPU not wanted" else ", GPU unavailable")
         val gpuWins = gpuMs < bestCpu * GPU_MARGIN
-        AppLog.i(report.append(" -> ").append(if (gpuWins) "GPU" else "CPU x$bestThreads").toString())
-        return TrackerTuning(bestThreads, gpuWins)
+        AppLog.i(report.append(" -> ").append(if (gpuWins) "GPU" else "CPU x$bestThreads").append(if (int8Wins) "" else ", float16 on the CPU").toString())
+        return TrackerTuning(bestThreads, gpuWins, int8Wins)
     }
 
     /**
      * GPU engines run the float16 model. CPU engines run the int8 one when it loads and gives sane
-     * output on a blank frame; otherwise (missing file, unsupported ops) float16 for good.
+     * output on a blank frame; otherwise (missing file, unsupported ops) float16 for good. Also float16 where
+     * [tune] found that no slower.
      */
     private fun build(gpu: Boolean, threads: Int): Engine {
-        if (!gpu && int8Usable) {
+        if (!gpu && int8Usable && int8Wins) {
             var engine: Engine? = null
             try {
                 engine = buildFrom(model.cpuAsset, gpu = false, threads = threads, kind = "CPU int8")
@@ -424,10 +458,12 @@ class MoveNetTracker(private val context: Context, config: TrackerConfig) : Clos
         /** The whole analysis frame is on screen. */
         val FULL_VIEW = CropRegion(0f, 0f, 1f, 1f)
         private val THREAD_CHOICES = intArrayOf(2, 3, 4)
-        /** Leaves two of the fast cores for the first engine's driver, the camera and drawing. */
-        private const val SECOND_THREADS = 2
+        /** Leaves fast cores for the first engine's driver, the camera and drawing. */
+        private val SECOND_THREADS = intArrayOf(2, 3)
         /** Running side by side may take this much longer and still win: it frees the GPU for drawing. */
         private const val PARALLEL_ALLOWANCE = 1.3
+        /** The float16 model may take this much longer on the CPU: it is more accurate. */
+        private const val FLOAT_ALLOWANCE = 1.1
         /** GPU must beat the best CPU setting by 10% to be chosen (it also adds readback jitter). */
         private const val GPU_MARGIN = 0.9
         private const val BENCH_WARMUP = 3
@@ -616,7 +652,7 @@ private class Engine(
 }
 
 /** Fastest settings measured on this device for one model; persisted per app version. */
-data class TrackerTuning(val cpuThreads: Int, val gpuWins: Boolean) {
+data class TrackerTuning(val cpuThreads: Int, val gpuWins: Boolean, val int8Wins: Boolean = true) {
     companion object {
         private const val PREFS = "tracker_tuning"
 
@@ -632,19 +668,19 @@ data class TrackerTuning(val cpuThreads: Int, val gpuWins: Boolean) {
             val parts = prefs(context).getString(key(context, name), null)?.split(',') ?: return null
             val threads = parts.getOrNull(0)?.toIntOrNull() ?: return null
             val gpu = parts.getOrNull(1)?.toBooleanStrictOrNull() ?: return null
-            return TrackerTuning(threads.coerceIn(1, 8), gpu)
+            val int8 = parts.getOrNull(2)?.toBooleanStrictOrNull() ?: true
+            return TrackerTuning(threads.coerceIn(1, 8), gpu, int8)
         }
 
         fun save(context: Context, name: String, tuning: TrackerTuning) {
-            prefs(context).edit().putString(key(context, name), "${tuning.cpuThreads},${tuning.gpuWins}").apply()
+            prefs(context).edit().putString(key(context, name), "${tuning.cpuThreads},${tuning.gpuWins},${tuning.int8Wins}").apply()
         }
 
-        /** A stored yes/no measurement, or null if it was never taken on this version. */
-        fun loadFlag(context: Context, name: String): Boolean? =
-            prefs(context).getString(key(context, name), null)?.toBooleanStrictOrNull()
+        /** Threads the second player's engine runs best with, 0 if it does not pay, null if never measured on this version. */
+        fun loadThreads(context: Context, name: String): Int? = prefs(context).getString(key(context, name), null)?.toIntOrNull()
 
-        fun saveFlag(context: Context, name: String, value: Boolean) {
-            prefs(context).edit().putString(key(context, name), value.toString()).apply()
+        fun saveThreads(context: Context, name: String, threads: Int) {
+            prefs(context).edit().putString(key(context, name), threads.toString()).apply()
         }
 
         /** Forgets all measurements (e.g. from the menu), so the next start re-tunes. */
