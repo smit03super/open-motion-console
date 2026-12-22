@@ -34,6 +34,7 @@ data class TrackerConfig(
     val smoothing: Boolean,
     /** False keeps the CPU on the float16 model. */
     val allowInt8: Boolean,
+    val twoPlayerMode: TwoPlayerMode,
     val generation: Int,
 )
 
@@ -45,6 +46,7 @@ data class TrackerConfig(
  * small model. A second engine on its own CPU threads runs one of them at the same time where the
  * device can keep up, which also halves the load on the GPU that has to draw the screen. If two
  * passes per frame are still too much, players take turns frame by frame instead (see [Pace]).
+ * [TwoPlayerMode] can fix any of these arrangements instead.
  *
  * The primary engine is built lazily on the first [process] call so a GPU delegate lives on the
  * thread that uses it. Not thread-safe, except for [players].
@@ -143,7 +145,7 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
         val pair = dual ?: DualEngine(engine).also { dual = it }
         if (pair.poll()) pace.reset()
         val started = SystemClock.elapsedRealtimeNanos()
-        val sharing = pace.takeTurns
+        val sharing = config.twoPlayerMode.takeTurns(tooHeavy = pace.takeTurns)
         if (sharing) {
             turn = 1 - turn
             val s = subjects[turn]
@@ -184,7 +186,7 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
 
         init {
             // Until the second engine is ready, both players share the first one.
-            if (TrackerTuning.loadFlag(context, key) != false) {
+            if (config.twoPlayerMode.wantsSecondEngine(TrackerTuning.loadFlag(context, key))) {
                 pending = worker.submit<Engine> { build(gpu = false, threads = SECOND_THREADS) }
             }
         }
@@ -215,7 +217,7 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
             val engine = runCatching { ready.get() }
                 .onFailure { AppLog.w("Second pose engine unavailable; players share one", it) }
                 .getOrNull() ?: return
-            val wins = TrackerTuning.loadFlag(context, key) ?: run {
+            val wins = config.twoPlayerMode == TwoPlayerMode.SPLIT || TrackerTuning.loadFlag(context, key) ?: run {
                 val inTurn = median { first.invokeBlank(); first.invokeBlank() }
                 val together = median { parallel(engine, { first.invokeBlank() }, { engine.invokeBlank() }) }
                 AppLog.i("Two players: in turn %.1f ms, together %.1f ms".format(inTurn, together))

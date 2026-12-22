@@ -26,6 +26,7 @@ device test results the user reported, decisions made, and open issues. Read it 
   screen left, P2 right; `SubjectTracking` drops duplicates). Two players = two Lightning passes per
   frame; a second CPU engine runs one in parallel unless a one-time benchmark says it is clearly slower
   (it frees the GPU for drawing), and `Pace` makes players take turns when tracking is still too heavy.
+  The "Two-player tracking" setting (`TwoPlayerMode`) fixes the arrangement for comparisons on the device.
   CPU threads vs GPU also chosen by benchmark. CPU engines use int8 MoveNet, the GPU float16
   (`PoseModel.cpuAsset`, falls back to float16). Each two-player pass greys out the other player's torso,
   and `SubjectTracking.resolveLimbs` keeps arms on the right person. The number of players is set by the lobby

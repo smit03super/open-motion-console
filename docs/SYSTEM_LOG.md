@@ -437,3 +437,19 @@ low-resolution pictures added, starting from the first stage. Planned for 105 mi
 
 **Open issues**: the CPU file loses 1.6 points on wrists in sharp pictures against stock; its 8-bit rounding is the
 likely limit, not the training. Blur and dim light are simulated; nothing here has been tried on the S8.
+
+---
+
+## 2026-12-22: Two-player tracking setting
+
+**Build 22** (second training stage): CI passed. No device report yet.
+
+**User ideas**: load one model on the GPU and feed it the players alternately; keep the GPU for video work and move the
+rest to the CPU. The first already existed as a fallback. Game logic, crop resizing, smoothing and sound already run on
+the CPU; player 2's pose pass is the only sizeable tracking work that can move between the two.
+
+**Changed**: "Two-player tracking" setting: Auto (as before), GPU + CPU, GPU only, GPU taking turns. The fixed choices
+skip the benchmark and never switch by themselves.
+
+**Next**: make the best one the default from play tests on the S8. GPU only gives player 2 the more accurate model
+(wrists in sharp pictures 71.1 against 65.1).

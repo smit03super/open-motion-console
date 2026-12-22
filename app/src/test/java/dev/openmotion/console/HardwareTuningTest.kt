@@ -118,4 +118,24 @@ class HardwareTuningTest {
         assertEquals(720, scale.maxHeight)
         assertFalse(scale.report(40f, 60f))
     }
+
+    @Test
+    fun fixedTwoPlayerModesIgnoreTheMeasurements() {
+        for (measured in listOf(true, false, null)) {
+            assertTrue(TwoPlayerMode.SPLIT.wantsSecondEngine(measured))
+            assertFalse(TwoPlayerMode.SHARED.wantsSecondEngine(measured))
+            assertFalse(TwoPlayerMode.ALTERNATE.wantsSecondEngine(measured))
+        }
+        assertTrue(TwoPlayerMode.AUTO.wantsSecondEngine(null))
+        assertFalse(TwoPlayerMode.AUTO.wantsSecondEngine(false))
+        for (heavy in listOf(true, false)) {
+            assertEquals(heavy, TwoPlayerMode.AUTO.takeTurns(heavy))
+            assertTrue(TwoPlayerMode.ALTERNATE.takeTurns(heavy))
+            assertFalse(TwoPlayerMode.SHARED.takeTurns(heavy))
+            assertFalse(TwoPlayerMode.SPLIT.takeTurns(heavy))
+        }
+        assertEquals(Processor.AUTO, TwoPlayerMode.AUTO.processor(Processor.AUTO))
+        assertEquals(Processor.GPU, TwoPlayerMode.SHARED.processor(Processor.AUTO))
+        assertEquals(Processor.CPU, TwoPlayerMode.SHARED.processor(Processor.CPU))
+    }
 }

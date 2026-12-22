@@ -37,6 +37,10 @@ class Settings(context: Context) {
         get() = runCatching { Processor.valueOf(prefs.getString(KEY_PROCESSOR, null) ?: "") }.getOrDefault(Processor.AUTO)
         set(value) = prefs.edit().putString(KEY_PROCESSOR, value.name).apply()
 
+    var twoPlayerMode: TwoPlayerMode
+        get() = runCatching { TwoPlayerMode.valueOf(prefs.getString(KEY_TWO_PLAYER, null) ?: "") }.getOrDefault(TwoPlayerMode.AUTO)
+        set(value) = prefs.edit().putString(KEY_TWO_PLAYER, value.name).apply()
+
     /** Short camera exposure, so fast hands do not blur. */
     var sharpMotion: Boolean
         get() = prefs.getBoolean(KEY_SHARP_MOTION, true)
@@ -70,6 +74,7 @@ class Settings(context: Context) {
         private const val KEY_SHOW_CAMERA = "show_camera"
         private const val KEY_SMOOTHING = "smoothing"
         private const val KEY_PROCESSOR = "processor"
+        private const val KEY_TWO_PLAYER = "two_player_mode"
         private const val KEY_SHARP_MOTION = "sharp_motion"
         private const val KEY_HUD = "show_hud"
     }
