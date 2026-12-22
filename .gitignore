@@ -10,3 +10,8 @@ app/src/main/assets/*.tflite
 # Created by CI (see .github/workflows/build.yml)
 keystore/*.jks
 .kotlin/
+# Fine-tuning downloads and checkpoints
+tools/finetune/data/
+tools/finetune/stock/
+tools/finetune/out/
+__pycache__/
