@@ -13,7 +13,8 @@ Runs on a CPU: about 25 minutes of downloads and 1-2 hours of training on 4 core
     python data.py train 24000 data/more 9000   # optional: more people, 13 GB
     python train.py 9 1e-4 warm
     python train.py 60 2e-4 final data/warm.pt
-    python export.py data/final.pt out/movenet_lightning
+    python train.py 105 2e-4 stage2 data/final.pt   # second stage: also uses data/more, adds dim and low-res pictures
+    python export.py data/stage2.pt out/movenet_lightning
     python evaluate.py stock/*.tflite out/*.tflite
 
 - `train.py`: the stock model reads the sharp photo and the new one must give the same answer on a blurred, noisy copy.
