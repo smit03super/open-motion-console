@@ -453,3 +453,28 @@ skip the benchmark and never switch by themselves.
 
 **Next**: make the best one the default from play tests on the S8. GPU only gives player 2 the more accurate model
 (wrists in sharp pictures 71.1 against 65.1).
+
+---
+
+## 2026-12-22: Three new games, hand pointer for every button
+
+**Build 23** (two-player tracking setting): CI passed. No device report yet.
+
+**Research**: an agent triaged competitors' motion games against this hardware. Built its top three, original names and art:
+- **Rooftop Courier** (from dodge runners): lean and duck past obstacles seen 3 s ahead, grab parcels. Shoulders only.
+- **Fog Painters** (from window wiping): forearms wipe fog off a picture; no timing windows.
+- **Updraft** (from flap-to-fly): downstrokes lift, arms out glide, leaning steers.
+Next on that list: Patch Crew (hold several spots at once), Longbow Fair (draw a bow). Ruled out: boxing, tennis, bowling,
+licensed-song dancing.
+
+**Changed**
+- Home screen is a grid of four columns; score tabs likewise.
+- Hand hover: the pointer used to sit on the hand in the camera picture and needed a hand above mid-torso, so low buttons
+  (START, Play again, the last settings) could not be reached. `HandPointer` fixes that. A press now needs the hand to
+  leave the button before it can press again.
+
+**Language question**: no rewrite. Tracking already runs in native TensorFlow Lite and on the GPU; Kotlin only does the
+light work around it. Move single hot spots to C++ only if device timings show one.
+
+**Checks**: simulated players dodge, wipe, fly and press every button on six screens by hand. Difficulty and feel on the
+S8 are unknown.

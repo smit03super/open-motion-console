@@ -39,9 +39,10 @@ device test results the user reported, decisions made, and open issues. Read it 
 - `ConsoleView`: transparent SurfaceView overlay drawn once per vsync (Choreographer on its own thread).
 - UI (`Shell`): home, lobby (1/2 players, named `Profiles`, difficulty), rename, settings, scores,
   pause, results. Buttons register as they draw; d-pad focus is spatial, so new screens need no
-  navigation code. Raised hand held on a button for 1.2 s presses it.
-- Games (`games/`, shared loop `MotionGame`): Pulse Blades, Lantern Slash, Keeper, Pop Pads, Shape
-  Shift. Rounds take a `Setup` (names, level, seconds); every target has an owner; rounds wait for all
+  navigation code. `HandPointer` maps a box in front of the chest to the whole screen, so a raised hand reaches every
+  button; holding for 1.2 s presses it once. Hands never press anything during a round.
+- Games (`games/`, shared loop `MotionGame`): Pulse Blades, Rooftop Courier, Updraft, Fog Painters, Lantern Slash,
+  Keeper, Pop Pads, Shape Shift. `Stance` measures leaning and ducking against how the player normally stands. Rounds take a `Setup` (names, level, seconds); every target has an owner; rounds wait for all
   players to be in view and freeze when nobody is. Sound and music are synthesized (`Audio`, `Synth`).
 - `StartupGuard`: a start that never finishes (e.g. a driver crash) makes the next launch use a safer `StartMode`
   (no GPU, basic, camera off) and shows what it was doing. `StartupTest` launches the real activity: keep it passing,
@@ -84,7 +85,7 @@ device test results the user reported, decisions made, and open issues. Read it 
    toggle works without touch.
 
 ## Next milestones
-2-3. Done (slicing game; launcher and five games). Tune difficulty from device play tests.
+2-3. Done (slicing game; launcher and eight games). Tune difficulty from device play tests.
 4. Calibration (play-area and body-size check),
    optional home-screen/console mode, and a menu item that opens Android's uninstall prompt.
 5. Later: Wi-Fi game-state link to a TV-side renderer for devices without video out.
