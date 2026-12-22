@@ -569,6 +569,6 @@ class ScreensTest {
         /** Shoulder width of the simulated body, as a share of the picture's width. */
         const val SHOULDERS = 0.08f
         /** Flailing arms alone cannot score here; these have players of their own below. */
-        val NEEDS_AIM = setOf("shape_shift", "rooftop_courier")
+        val NEEDS_AIM = setOf("shape_shift", "rooftop_courier", "updraft")
     }
 }

@@ -31,6 +31,10 @@ device test results the user reported, decisions made, and open issues. Read it 
   (`PoseModel.cpuAsset`, falls back to float16). Each two-player pass greys out the other player's torso,
   and `SubjectTracking.resolveLimbs` keeps arms on the right person. The number of players is set by the lobby
   (`Shell.Host.trackPlayers`), menus track one person. MoveNet's 17 keypoints map into 33 points.
+- `CpuDelegate` + `app/src/main/cpp/cpu_delegate.c`: TensorFlow Lite's Java library ignores the thread count on its fast CPU
+  path (2.16.1 to at least LiteRT 1.4.1), so we create that delegate ourselves. Needs the NDK and CMake versions in `app/build.gradle.kts`.
+- Changing tracking settings keeps the loaded GPU model (`MoveNetTracker.reconfigure`); reloading it takes 4-6 s on the S8.
+- `PlayLog` writes fps, model time, delays, battery temperature and free RAM to the shared log every 5 s of play.
 - Games aim with `LEFT_HAND`/`RIGHT_HAND` (estimated beyond the wrist from the forearm), not the wrist.
   Timing is judged minus `inputLag` (camera and TV delay).
 - `PlayerSmoother`: One Euro per slot; hands predicted up to 30 ms (camera-to-pose latency) and

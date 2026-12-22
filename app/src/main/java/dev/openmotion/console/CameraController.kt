@@ -89,7 +89,10 @@ class CameraController(
     @Volatile var exposureLabel = "-"
         private set
     /** Short-exposure control for the bound camera, or null if off or unsupported. */
-    private class Shutter(val camera: Camera, val control: MotionExposure, val frameNanos: Long)
+    private class Shutter(val camera: Camera, val control: MotionExposure, val frameNanos: Long) {
+        /** Analysis thread: shutter time last written to the log, 0 for automatic. */
+        var loggedExposure = 0L
+    }
     @Volatile private var shutter: Shutter? = null
 
     /**
@@ -206,6 +209,7 @@ class CameraController(
 
     private fun exposureReader(control: MotionExposure?) = object : CameraCaptureSession.CaptureCallback() {
         private var frames = 0
+        private val country = Mains.country()
 
         override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
             val exposure = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: return
@@ -215,7 +219,10 @@ class CameraController(
             control?.onResult(
                 exposure, gain,
                 settled = result.get(CaptureResult.CONTROL_AE_STATE) == CameraMetadata.CONTROL_AE_STATE_CONVERGED,
-                mains50 = result.get(CaptureResult.STATISTICS_SCENE_FLICKER) == CameraMetadata.STATISTICS_SCENE_FLICKER_50HZ,
+                mains50 = Mains.is50Hz(
+                    cameraSays50 = result.get(CaptureResult.STATISTICS_SCENE_FLICKER) == CameraMetadata.STATISTICS_SCENE_FLICKER_50HZ,
+                    country = country,
+                ),
             )
         }
     }
@@ -224,7 +231,10 @@ class CameraController(
     private fun adjustExposure(frame: RgbaFrame) {
         val s = shutter ?: return
         val command = s.control.onFrame(frame.meanGreen(), SystemClock.elapsedRealtimeNanos()) ?: return
-        AppLog.i("Exposure: $command")
+        // Brightness steps would flood the log; the shutter time is what matters.
+        val exposure = (command as? MotionExposure.Command.Manual)?.exposureNanos ?: 0L
+        if (exposure != s.loggedExposure) AppLog.i("Exposure: $command")
+        s.loggedExposure = exposure
         val control = Camera2CameraControl.from(s.camera.cameraControl)
         when (command) {
             MotionExposure.Command.Auto -> control.clearCaptureRequestOptions()

@@ -13,6 +13,7 @@ val sharedKeystore = rootProject.file("keystore/shared-debug.jks")
 android {
     namespace = "dev.openmotion.console"
     compileSdk = 35
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "dev.openmotion.console"
@@ -56,6 +57,14 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    // Only cpu_delegate.c: gives TensorFlow Lite's CPU path its threads.
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     testOptions {

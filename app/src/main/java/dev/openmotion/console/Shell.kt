@@ -96,6 +96,11 @@ class Shell(
     /** A round is on screen without a menu over it. */
     val inGame: Boolean @Synchronized get() = screen == Screen.GAME && game?.phase in ACTIVE && !pauseOpen
 
+    /** The round on screen for the log, e.g. "Pop Pads, Normal, 2 players", or null outside one. */
+    val nowPlaying: String? @Synchronized get() = game?.takeIf { inGame }?.let(::describe)
+
+    private fun describe(g: MotionGame) = "${g.title}, ${host.level.label}, ${g.players.size} player${if (g.players.size == 1) "" else "s"}"
+
     /** The performance stats belong over games and settings, not over the menus. */
     val showsStats: Boolean @Synchronized get() = inGame || screen == Screen.SETTINGS
 
@@ -400,6 +405,7 @@ class Shell(
         blockHover()
         val time = System.currentTimeMillis()
         resultEntries = g.players.map { Scoreboard.Entry(it.score, time, it.slot, g.resultDetail(it), it.name) }
+        AppLog.i("Round over: ${describe(g)}, score ${resultEntries.joinToString(" and ") { it.score.toString() }}")
         // A round nobody scored in is not a high score.
         val scored = resultEntries.filter { it.score > 0 }
         val ranks = if (scored.isEmpty()) emptyList() else scoreboard.submit(g.id, scored)

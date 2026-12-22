@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -56,6 +57,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
     @Volatile private var lastPose: PoseFrame? = null
     private val cameraFps = RateCounter()
     private val trackingFps = RateCounter()
+    private val playLog by lazy { PlayLog(applicationContext) }
 
     private var lastAxisX = 0f
     private var lastAxisY = 0f
@@ -69,6 +71,10 @@ class MainActivity : ComponentActivity(), Shell.Host {
     private val hudUpdater = object : Runnable {
         override fun run() {
             updateHud()
+            playLog.poll(
+                SystemClock.elapsedRealtimeNanos(), shell.nowPlaying, view.renderFps(), cameraFps.rate(), view.poseToDrawMs,
+                processorLabel, camera.exposureLabel,
+            )?.let(AppLog::i)
             ui.postDelayed(this, 250)
         }
     }
@@ -188,8 +194,9 @@ class MainActivity : ComponentActivity(), Shell.Host {
     private fun sizeKey(): Long = (preview.width.toLong() shl 32) or preview.height.toLong()
 
     /** Applies the current tracking settings; the camera thread swaps trackers on its next frame. */
-    private fun rebuildTracker() {
+    private fun rebuildTracker(remeasure: Boolean = false) {
         if (guard.mode == StartMode.NO_CAMERA) return
+        if (remeasure) trackerGeneration++
         failedConfig = null
         lastPose = null
         view.pose = null
@@ -200,8 +207,9 @@ class MainActivity : ComponentActivity(), Shell.Host {
             smoothing = settings.smoothing,
             allowInt8 = guard.mode < StartMode.BASIC,
             twoPlayerMode = settings.twoPlayerMode,
-            generation = ++trackerGeneration,
+            generation = trackerGeneration,
         )
+        AppLog.i("Settings: ${settingsSummary()}")
     }
 
     /** Analysis thread: track the frame and publish the pose. */
@@ -214,7 +222,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
         if (skipped) return
         try {
             var t = tracker
-            if (t == null || t.config != config) {
+            if (t == null || (t.config != config && !t.reconfigure(config))) {
                 t?.close()
                 t = MoveNetTracker(applicationContext, config)
                 tracker = t
@@ -231,6 +239,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
             trackingFps.tick()
             guard.onFrameTracked()
             lastPose = pose
+            playLog.onPose(pose)
             view.pose = pose
         } catch (t: Throwable) {
             AppLog.e("Pose tracker failed", t)
@@ -318,7 +327,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
         },
         Shell.SettingRow("Re-measure tracker speed", null) {
             TrackerTuning.clear(this)
-            rebuildTracker()
+            rebuildTracker(remeasure = true)
         },
         Shell.SettingRow(if (resetArmed) "Reset all scores: press again to confirm" else "Reset all scores", null) {
             if (resetArmed) {
@@ -336,7 +345,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
             }
         },
         Shell.SettingRow("Share logs", null) {
-            shareText("Open Motion logs", DeviceInfo.summary(this) + "\n\n" + AppLog.dump())
+            shareText("Open Motion logs", "${DeviceInfo.summary(this)}\nSettings: ${settingsSummary()}\n\n${AppLog.dump()}")
         },
     )
 
@@ -422,6 +431,10 @@ class MainActivity : ComponentActivity(), Shell.Host {
         runCatching { startActivity(Intent.createChooser(send, label)) }
             .onFailure { AppLog.w("No app to share logs with; copied to clipboard instead", it) }
     }
+
+    private fun settingsSummary() =
+        "processor ${settings.processor.name.lowercase()}, two players ${settings.twoPlayerMode.label}, " +
+            "sharp motion ${onOff(settings.sharpMotion)}, smoothing ${onOff(settings.smoothing)}, ${settings.facing.name.lowercase()} camera"
 
     private fun onOff(b: Boolean) = if (b) "On" else "Off"
 

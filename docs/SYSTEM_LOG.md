@@ -478,3 +478,26 @@ light work around it. Move single hot spots to C++ only if device timings show o
 
 **Checks**: simulated players dodge, wipe, fly and press every button on six screens by hand. Difficulty and feel on the
 S8 are unknown.
+
+---
+
+## 2026-12-22: First device log of build 25, fixes for what it showed
+
+**Builds 24 and 25** (hand pointer for every button; pull request #9 merged into `main`): CI passed.
+
+**Device report** (S8, build 25, 22 minutes): starts and runs, no errors. GPU pass 11.7 ms at first, about 18 ms later (heat is
+likely, not proven). Two players on the GPU 25.6 to 35.5 ms per frame. CPU 39 ms with 2, 3 or 4 threads alike; GPU + CPU together
+69 ms, so Auto refused it. Overlay dropped to 720 lines once (46 fps). Camera reported 50 Hz lamps. Every tracking setting
+change reloaded the model for 4-6 s.
+
+**Changed**
+- CPU tracking really uses its threads. Cause: TensorFlow Lite's library creates its CPU delegate with default options, so one
+  thread (read from its machine code; LiteRT 1.0.1 to 1.4.1 are the same). `CpuDelegate` creates it with the count we ask for.
+  Run in an Android 9 x86 runtime on the build machine: 10 ms on one thread, 7-10 on two, 5-7 on three. S8 gain unknown.
+- Tracking settings change without reloading the GPU model.
+- In countries with only 60 Hz mains (by time zone) the shutter is 8.3 ms whatever the camera reports.
+- The log gets a line every 5 s of play, the settings, and round scores. Shutter brightness steps no longer fill it.
+- Fixed modes no longer log "taking turns" while both players are tracked. Unneeded phone and storage permissions removed.
+- Updraft's flailing-player test failed at random (it cannot steer); its steering test covers scoring.
+
+**Open**: whether GPU + CPU now wins on the S8; heat; difficulty.

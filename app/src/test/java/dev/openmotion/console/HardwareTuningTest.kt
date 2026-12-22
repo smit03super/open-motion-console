@@ -56,6 +56,16 @@ class HardwareTuningTest {
     }
 
     @Test
+    fun cameraIsOverruledOnlyWhereMainsIsAlwaysSixtyHertz() {
+        assertFalse(Mains.is50Hz(cameraSays50 = true, country = "CA"))
+        assertTrue(Mains.is50Hz(cameraSays50 = true, country = "GB"))
+        // Japan has both.
+        assertTrue(Mains.is50Hz(cameraSays50 = true, country = "JP"))
+        assertTrue(Mains.is50Hz(cameraSays50 = true, country = null))
+        assertFalse(Mains.is50Hz(cameraSays50 = false, country = "GB"))
+    }
+
+    @Test
     fun dimmerRoomsUseALongerExposureAndDarkOnesStayAutomatic() {
         val dim = FakeCamera(light = 0.5, maxIso = 800)
         dim.run(5)

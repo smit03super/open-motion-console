@@ -5,6 +5,7 @@ import android.os.Process
 import android.os.SystemClock
 import androidx.core.content.pm.PackageInfoCompat
 import org.tensorflow.lite.DataType
+import org.tensorflow.lite.Delegate
 import org.tensorflow.lite.Interpreter
 import org.tensorflow.lite.gpu.GpuDelegate
 import org.tensorflow.lite.gpu.GpuDelegateFactory
@@ -27,7 +28,7 @@ enum class PoseModel(val asset: String, val cpuAsset: String, val inW: Int, val 
     LIGHTNING("movenet_lightning.tflite", "movenet_lightning_int8.tflite", 192, 192, "MoveNet Lightning"),
 }
 
-/** [generation] changes on every rebuild request, so an identical config still gets a fresh tracker. */
+/** [generation] changes when the engines must be built and measured afresh, whatever else stays the same. */
 data class TrackerConfig(
     val model: PoseModel,
     val processor: Processor,
@@ -51,7 +52,11 @@ data class TrackerConfig(
  * The primary engine is built lazily on the first [process] call so a GPU delegate lives on the
  * thread that uses it. Not thread-safe, except for [players].
  */
-class MoveNetTracker(private val context: Context, val config: TrackerConfig) : Closeable {
+class MoveNetTracker(private val context: Context, config: TrackerConfig) : Closeable {
+
+    /** What it runs with now; see [reconfigure]. */
+    var config = config
+        private set
 
     private val model = config.model
     private val pixels = PixelFrame()
@@ -66,7 +71,10 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
     private val pace = Pace()
     private var turn = 0
     private var primary: Engine? = null
-    private var primaryLabel = "-"
+    private var primaryOnGpu = false
+    /** The primary engine alone, e.g. "GPU"; [primaryLabel] adds whether it was chosen automatically. */
+    private var primaryKind = "-"
+    private val primaryLabel get() = primaryKind + if (config.processor == Processor.AUTO) " (auto)" else ""
     private var dual: DualEngine? = null
     private var closed = false
 
@@ -77,6 +85,26 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
     /** Human-readable processor, e.g. "CPU x3 (auto)" or "GPU + CPU x2"; valid after the first [process]. */
     @Volatile var processorLabel = "-"
         private set
+
+    /**
+     * Applies new settings without reloading the main model, which takes seconds on a GPU. False if they need
+     * a different engine: close this tracker and make a new one then.
+     */
+    fun reconfigure(next: TrackerConfig): Boolean {
+        if (closed || primary == null) return false
+        if (next.model != config.model || next.allowInt8 != config.allowInt8 || next.generation != config.generation) return false
+        val gpu = when (next.processor) {
+            Processor.CPU -> false
+            Processor.GPU -> true
+            Processor.AUTO -> TrackerTuning.load(context, tuningKey(next))?.gpuWins ?: return false
+        }
+        if (gpu != primaryOnGpu) return false
+        config = next
+        dual?.close()
+        dual = null
+        pace.reset()
+        return true
+    }
 
     /**
      * Runs one frame and returns the tracked players. Throws if the model cannot be loaded or run.
@@ -159,7 +187,8 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
             b.accept(pixels.width, pixels.height)
             processorLabel = pair.label
         }
-        pace.report((SystemClock.elapsedRealtimeNanos() - started) / 1e6, pair.parallel)
+        // Fixed modes ignore the verdict, so they must not log one either.
+        if (config.twoPlayerMode == TwoPlayerMode.AUTO) pace.report((SystemClock.elapsedRealtimeNanos() - started) / 1e6, pair.parallel)
         SubjectTracking.resolveDuplicate(a, b)
         // An arm both passes claim, or one out of a person's reach, belongs to the other player.
         SubjectTracking.resolveLimbs(a, b, pixels.width, pixels.height)
@@ -179,7 +208,7 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
         }
         private var pending: Future<Engine>? = null
         private var second: Engine? = null
-        private val key = "${model.name}_pair_$primaryLabel"
+        private val key = "${model.name}_pair_$primaryKind"
         var label = "$primaryLabel x2 in turn"
             private set
         val parallel: Boolean get() = second != null
@@ -264,9 +293,8 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
     private fun createPrimary(): Engine {
         // With the CPU chosen the GPU is never touched, not even to time it.
         val cpuOnly = config.processor == Processor.CPU
-        val key = model.name + (if (cpuOnly) "_cpu" else "") + (if (config.allowInt8) "" else "_f16")
+        val key = tuningKey(config)
         val tuning = TrackerTuning.load(context, key) ?: tune(cpuOnly).also { TrackerTuning.save(context, key, it) }
-        val auto = if (config.processor == Processor.AUTO) " (auto)" else ""
         val wantGpu = when (config.processor) {
             Processor.CPU -> false
             Processor.GPU -> true
@@ -277,14 +305,19 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
                 .onFailure { AppLog.w("GPU delegate unavailable, using CPU", it) }
                 .getOrNull()
             if (gpu != null) {
-                primaryLabel = "GPU$auto"
+                primaryKind = "GPU"
+                primaryOnGpu = true
                 return gpu
             }
         }
         val cpu = build(gpu = false, threads = tuning.cpuThreads)
-        primaryLabel = "${cpu.kind} x${tuning.cpuThreads}$auto"
+        primaryKind = "${cpu.kind} x${tuning.cpuThreads}"
+        primaryOnGpu = false
         return cpu
     }
+
+    private fun tuningKey(c: TrackerConfig) =
+        c.model.name + (if (c.processor == Processor.CPU) "_cpu" else "") + (if (c.allowInt8) "" else "_f16")
 
     /** Times CPU at each thread count and the GPU once, on a blank frame. Runs once per model and app version. */
     private fun tune(cpuOnly: Boolean): TrackerTuning {
@@ -302,7 +335,7 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
         val gpuMs = if (cpuOnly) Double.MAX_VALUE else runCatching { build(gpu = true, threads = 1).use { e -> median { e.invokeBlank() } } }
             .onFailure { AppLog.w("GPU benchmark failed", it) }
             .getOrDefault(Double.MAX_VALUE)
-        if (gpuMs < Double.MAX_VALUE) report.append(", GPU %.1f ms".format(gpuMs)) else report.append(", GPU unavailable")
+        report.append(if (gpuMs < Double.MAX_VALUE) ", GPU %.1f ms".format(gpuMs) else if (cpuOnly) ", GPU not wanted" else ", GPU unavailable")
         val gpuWins = gpuMs < bestCpu * GPU_MARGIN
         AppLog.i(report.append(" -> ").append(if (gpuWins) "GPU" else "CPU x$bestThreads").toString())
         return TrackerTuning(bestThreads, gpuWins)
@@ -337,20 +370,22 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
         }
         val options = Interpreter.Options()
         AppLog.i("Loading $asset on $kind" + if (gpu) "" else " x$threads")
-        val delegate = if (gpu) GpuDelegate(gpuOptions()) else null
+        // The plain fallback mode (no int8) also leaves out our own native code.
+        val delegate: Delegate? = if (gpu) GpuDelegate(gpuOptions()) else if (config.allowInt8) CpuDelegate.create(threads) else null
         if (delegate != null) options.addDelegate(delegate) else options.setNumThreads(threads)
+        if (delegate is CpuDelegate) options.setUseXNNPACK(false).setNumThreads(1)
         val interpreter = try {
             Interpreter(buffer.duplicate().order(ByteOrder.nativeOrder()).apply { rewind() }, options)
                 .also { it.allocateTensors() }
         } catch (t: Throwable) {
-            delegate?.close()
+            (delegate as? Closeable)?.close()
             throw t
         }
         return try {
             Engine(interpreter, delegate, model, kind)
         } catch (t: Throwable) {
             interpreter.close()
-            delegate?.close()
+            (delegate as? Closeable)?.close()
             throw t
         }
     }
@@ -488,7 +523,7 @@ private class PixelFrame {
  */
 private class Engine(
     private val interpreter: Interpreter,
-    private val delegate: GpuDelegate?,
+    private val delegate: Delegate?,
     private val model: PoseModel,
     val kind: String,
 ) : Closeable {
@@ -570,7 +605,7 @@ private class Engine(
 
     override fun close() {
         runCatching { interpreter.close() }
-        runCatching { delegate?.close() }
+        runCatching { (delegate as? Closeable)?.close() }
     }
 
     private companion object {

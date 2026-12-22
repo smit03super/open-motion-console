@@ -10,7 +10,7 @@ import java.util.Locale
 /** Logcat plus an in-memory ring buffer, so logs can be shared from the device without ADB. */
 object AppLog {
     private const val TAG = "OpenMotion"
-    private const val MAX_LINES = 300
+    private const val MAX_LINES = 800
 
     private val lines = ArrayDeque<String>(MAX_LINES)
     private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
