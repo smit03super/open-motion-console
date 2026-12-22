@@ -19,13 +19,14 @@ import kotlin.math.sin
  *
  * A pose is a set of body segments pointing in given directions: straight arms, bent arms (upper
  * arm and forearm separately), the torso for leans, and thighs for leg poses. Harder poses are
- * mixed in as the round goes on. Legs are only judged when the camera can see them.
+ * mixed in as the round goes on. Legs are only judged when the camera can see them. Once everyone holds
+ * the pose the wall speeds up, so nobody stands waiting.
  */
 class ShapeShift : MotionGame(
     id = "shape_shift",
     title = "Shape Shift",
     tagline = "Match the pose before the wall hits",
-    howTo = "Copy the figure with your body. Hold it as the wall arrives.",
+    howTo = "Copy the figure and hold it until the wall is through. Holding it early speeds the wall up.",
     theme = Color.rgb(129, 140, 248),
 ) {
     /** A body segment, from one joint (or midpoint) toward another. */
@@ -58,6 +59,10 @@ class ShapeShift : MotionGame(
         var legsNanos = 0L
         /** Best match while the wall was arriving. */
         var best = 0f
+        /** Seconds the pose has been held on this wall. */
+        var held = 0f
+        /** How well the last sighting matched. */
+        var now = 0f
     }
 
     private val poses = Array(MAX_SLOTS) { Pose() }
@@ -66,6 +71,7 @@ class ShapeShift : MotionGame(
     private val recent = ArrayDeque<Shape>()
     private var cleared = 0
     private var walls = 0
+    private var rushing = false
 
     override fun onRoundStart() {
         wall = null
@@ -96,7 +102,9 @@ class ShapeShift : MotionGame(
         if (left != null && right != null) p.legsNanos = nowNanos
         // Judged over the last moments, not one instant: a tracking hiccup must not cost the wall.
         val w = wall ?: return
-        if (!w.resolved && (1f - w.t) * w.travel <= JUDGE_S) p.best = maxOf(p.best, quality(p, w.shape))
+        if (w.resolved) return
+        p.now = quality(p, w.shape)
+        if ((1f - w.t) * w.travel <= JUDGE_S * (if (rushing) RUSH else 1f)) p.best = maxOf(p.best, p.now)
     }
 
     private fun angle(j: List<Joint>, from: Int, to: Int): Float? {
@@ -138,14 +146,24 @@ class ShapeShift : MotionGame(
                 val shape = pickShape(progress)
                 recent.addLast(shape)
                 while (recent.size > RECENT) recent.removeFirst()
-                poses.forEach { it.best = 0f }
+                poses.forEach { it.best = 0f; it.held = 0f; it.now = 0f }
+                rushing = false
                 wall = Wall(shape, travel)
             }
             return
         }
         if (!w.resolved) {
-            w.t += dt / w.travel
-            if (w.t >= 1f) resolve(w)
+            var all = true
+            for (slot in 0 until playerCount) {
+                if (!inView(slot)) continue
+                val p = poses[slot]
+                p.held = if (p.now >= PASS) p.held + dt else 0f
+                if (p.held < HOLD_S) all = false
+            }
+            rushing = all
+            w.t += dt / w.travel * if (rushing) RUSH else 1f
+            // What the camera saw when the wall arrived is only known a moment later.
+            if ((w.t - 1f) * w.travel >= inputLag) resolve(w)
         } else {
             w.after += dt
             if (w.after > 0.9f) {
@@ -221,13 +239,17 @@ class ShapeShift : MotionGame(
         return min(d, 360f - d)
     }
 
+    /** The pose on the wall as segment name to angle, and the seconds until it hits; null between walls. */
+    internal fun wanted(): Pair<Map<String, Float>, Float>? =
+        wall?.takeIf { !it.resolved }?.let { w -> w.shape.target.mapKeys { it.key.name } to (1f - w.t) * w.travel }
+
     override fun hudExtra() = hudText(cleared * 1000 + walls) { "Walls $cleared / $walls" }
 
     override fun resultDetail(p: PlayerScore) = "${p.hits} walls cleared, ${p.misses} splats, best streak ${p.bestCombo}"
 
     override fun drawWorld(c: Canvas, art: Art) {
         val w = wall ?: return
-        val e = if (w.resolved) 1f else w.t * w.t
+        val e = if (w.resolved) 1f else (w.t * w.t).coerceAtMost(1f)
         // Wall grows from a small panel far away to the full screen.
         val width = aspect * (0.18f + 0.82f * e)
         val height = 1f * (0.18f + 0.82f * e)
@@ -238,7 +260,7 @@ class ShapeShift : MotionGame(
         val r = sx(cx + width / 2f)
         val b = sy(cy + height / 2f)
         val wallColor = when {
-            !w.resolved -> Color.rgb(99, 102, 241)
+            !w.resolved -> if (rushing) Art.mix(WALL, Art.GOOD, 0.5f) else WALL
             w.quality >= PASS -> Art.GOOD
             else -> Art.BAD
         }
@@ -340,6 +362,10 @@ class ShapeShift : MotionGame(
         const val PASS = 0.5f
         /** Seconds before arrival during which the best match counts. */
         const val JUDGE_S = 0.4f
+        /** Everyone holding the pose this long makes the wall come [RUSH] times as fast. */
+        const val HOLD_S = 0.7f
+        const val RUSH = 3f
+        val WALL = Color.rgb(99, 102, 241)
         const val STALE_NANOS = 400_000_000L
         const val SEEN = 0.3f
         /** Shapes that may not come back right away. */
@@ -357,7 +383,8 @@ class ShapeShift : MotionGame(
             Shape("T POSE", 1, arms(180f, 0f)),
             Shape("Y POSE", 1, arms(135f, 45f)),
             Shape("REACH UP", 1, arms(100f, 80f)),
-            Shape("LOW V", 1, arms(225f, 315f)),
+            // Well away from hanging arms (about 255 and 285), which must not pass for it.
+            Shape("LOW V", 1, arms(212f, 328f)),
             Shape("LEFT HIGH", 1, arms(135f, 315f)),
             Shape("RIGHT HIGH", 1, arms(225f, 45f)),
             Shape("LEFT OUT", 1, arms(180f, 270f)),

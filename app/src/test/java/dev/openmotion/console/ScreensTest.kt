@@ -67,7 +67,7 @@ class ScreensTest {
     @Before
     fun setUp() {
         scoreboard = Scoreboard(context)
-        shell = Shell(scoreboard, Profiles(context), audio, Handler(Looper.getMainLooper()), host)
+        shell = Shell(scoreboard, Profiles(context), audio, Handler(Looper.getMainLooper()), host, seed = { 7L })
     }
 
     @After
@@ -191,7 +191,9 @@ class ScreensTest {
         assertEquals(MotionGame.Phase.OVER, g.phase)
         assertEquals(players, g.players.size)
         g.players.forEach { p -> println("${g.id} ${players}p P${p.slot + 1}: ${p.score}, ${p.hits} hits, ${p.misses} misses") }
-        assertTrue("nobody could score in ${g.id}", g.players.all { it.hits > 0 } || g.id in NEEDS_AIM)
+        // Arms swinging along one line cannot reach a whole window, but what they wipe has to count.
+        val scored = if (g.id == "fog_painters") g.players.all { it.score > 0 } else g.players.all { it.hits > 0 }
+        assertTrue("nobody could score in ${g.id}", scored || g.id in NEEDS_AIM)
         shoot("${g.id}_${players}p_results")
     }
 
@@ -435,6 +437,7 @@ class ScreensTest {
         host.level = level
         people = emptyList()
         val g = shell.games[0] as PulseBlades
+        g.silent = true
         openGame(0)
         press(Shell.Action.CONFIRM)
         val rnd = java.util.Random(7)

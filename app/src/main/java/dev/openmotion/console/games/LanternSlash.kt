@@ -11,13 +11,13 @@ import kotlin.math.sqrt
 
 /**
  * Lanterns arc up from below; swipe through them. Letting one fall breaks the combo; thunder orbs
- * cost points. Two players share the sky, with equal numbers launched at each.
+ * cost points and gold lanterns are worth four. Two players share the sky, with equal numbers launched at each.
  */
 class LanternSlash : MotionGame(
     id = "lantern_slash",
     title = "Lantern Slash",
     tagline = "Swipe through flying lanterns",
-    howTo = "Swipe fast through lanterns. Avoid the thunder orbs.",
+    howTo = "Swipe fast through lanterns. Gold ones count four times. Never touch the dark thunder orbs.",
     theme = Color.rgb(249, 115, 22),
 ) {
     private class Target(
@@ -25,6 +25,7 @@ class LanternSlash : MotionGame(
         var x: Float, var y: Float, var vx: Float, var vy: Float, val spin: Float,
     ) {
         var angle = 0f
+        val gold get() = variant == GOLD
     }
 
     private class Half(
@@ -55,7 +56,7 @@ class LanternSlash : MotionGame(
             spawnTimer = (1.15f - 0.55f * progress) * pace
             val most = when (level) { Level.EASY -> 1.5f; Level.NORMAL -> 2f; Level.HARD -> 3f }
             val count = 1 + rng.nextInt(1 + (progress * most).toInt())
-            val thunderShare = when (level) { Level.EASY -> 0.05f; Level.NORMAL -> 0.1f; Level.HARD -> 0.15f } * (1f + progress)
+            val thunderShare = when (level) { Level.EASY -> 0.08f; Level.NORMAL -> 0.18f; Level.HARD -> 0.26f } * (1f + progress)
             repeat(count * playerCount) {
                 launch(nextOwner, thunder = false)
                 nextOwner = (nextOwner + 1) % playerCount
@@ -68,10 +69,13 @@ class LanternSlash : MotionGame(
             t.y += t.vy * dt
             t.angle += t.spin * dt
             val fell = t.vy > 0f && t.y > 1f + t.r + 0.05f
-            if (fell && !t.thunder) {
+            if (fell && !t.thunder && inView(t.owner)) {
                 val p = score(t.owner)
                 p.misses++
-                if (p.combo >= 2) popup(t.x, 0.95f, "COMBO LOST", Art.BAD, 3f)
+                if (p.combo >= 2) {
+                    popup(t.x, 0.95f, "COMBO LOST", Art.BAD, 3f)
+                    audio.play(Audio.Sfx.MISS)
+                }
                 p.combo = 0
             }
             fell
@@ -104,7 +108,7 @@ class LanternSlash : MotionGame(
         val vy = -sqrt(2f * GRAVITY * (y0 - apex))
         val flight = -vy / GRAVITY
         val xApex = (b.cx + (rng.nextFloat() * 2f - 1f) * reach).coerceIn(0.1f * aspect, 0.9f * aspect)
-        targets.add(Target(owner, thunder, r, rng.nextInt(COLORS.size), x0, y0, (xApex - x0) / flight, vy, (rng.nextFloat() - 0.5f) * 3f))
+        targets.add(Target(owner, thunder, r, if (!thunder && rng.nextFloat() < GOLD_SHARE) GOLD else rng.nextInt(GOLD), x0, y0, (xApex - x0) / flight, vy, (rng.nextFloat() - 0.5f) * 3f))
     }
 
     override fun onSwipe(slot: Int, side: Int, x0: Float, y0: Float, x1: Float, y1: Float, speed: Float) {
@@ -118,11 +122,11 @@ class LanternSlash : MotionGame(
             if (distToSegment(t.x, t.y, x0, y0, x1, y1) > t.r + HIT_PAD) continue
             it.remove()
             if (t.thunder) {
-                penalty(slot, 25, t.x, t.y)
+                penalty(slot, 40, t.x, t.y)
                 audio.play(Audio.Sfx.BOMB)
                 continue
             }
-            hit(slot, 10, t.x, t.y)
+            hit(slot, if (t.gold) 40 else 10, t.x, t.y, if (t.gold) "GOLD" else null)
             count++
             val nx = -dy / len
             val ny = dx / len
@@ -138,6 +142,11 @@ class LanternSlash : MotionGame(
             score(slot).score += bonus
             popup(x1, y1 - 0.08f, "${count}x slice +$bonus", Art.ACCENT)
         }
+    }
+
+    override fun cues(slot: Int): List<Cue> = targets.filter { it.owner == slot || it.thunder }.map {
+        val fall = (it.vy + sqrt(max(it.vy * it.vy + 2f * GRAVITY * (1f - it.y), 0f))) / GRAVITY
+        Cue(it, it.x, it.y, fall, vx = it.vx, vy = it.vy, avoid = it.thunder)
     }
 
     override fun hudExtra(): String {
@@ -211,7 +220,9 @@ class LanternSlash : MotionGame(
     private companion object {
         const val GRAVITY = 1.5f
         const val HIT_PAD = 0.02f
-        val COLORS = intArrayOf(Color.rgb(239, 68, 68), Color.rgb(249, 115, 22), Color.rgb(45, 212, 191))
+        val COLORS = intArrayOf(Color.rgb(239, 68, 68), Color.rgb(249, 115, 22), Color.rgb(45, 212, 191), Art.ACCENT)
+        const val GOLD = 3
+        const val GOLD_SHARE = 0.07f
         val SPIKE_X = FloatArray(8) { Math.cos(it * Math.PI / 4).toFloat() }
         val SPIKE_Y = FloatArray(8) { Math.sin(it * Math.PI / 4).toFloat() }
     }

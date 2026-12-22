@@ -30,7 +30,20 @@ abstract class MotionGame(
     enum class Level(val label: String) { EASY("Easy"), NORMAL("Normal"), HARD("Hard") }
 
     /** One round's options, chosen in the lobby. [names] has one entry per player, slot order. */
-    class Setup(val roundSeconds: Int, val names: List<String>, val level: Level, val beatOffsetMs: Int = 0)
+    class Setup(
+        val roundSeconds: Int, val names: List<String>, val level: Level, val beatOffsetMs: Int = 0,
+        /** Rounds with the same seed bring the same targets. */
+        val seed: Long = System.nanoTime(),
+    )
+
+    /**
+     * Something on screen a player reacts to, in world units: where it is now, how it moves, and the
+     * seconds until it must be dealt with. [side] is the hand it needs (-1 for either).
+     */
+    internal class Cue(
+        val key: Any, val x: Float, val y: Float, val due: Float, val side: Int = -1,
+        val vx: Float = 0f, val vy: Float = 0f, val avoid: Boolean = false,
+    )
 
     enum class Phase { IDLE, COUNTDOWN, PLAYING, OVER }
 
@@ -76,7 +89,8 @@ abstract class MotionGame(
     }
 
     lateinit var audio: Audio
-    protected val rng = Random(System.nanoTime())
+    protected var rng = Random(0)
+        private set
 
     var phase = Phase.IDLE
         private set
@@ -138,6 +152,7 @@ abstract class MotionGame(
     fun start(setup: Setup) {
         require(setup.names.size in 1..MAX_SLOTS) { "unsupported player count ${setup.names.size}" }
         this.setup = setup
+        rng = Random(setup.seed)
         elapsed = 0f
         countdown = COUNTDOWN_S
         lastCount = 0
@@ -149,6 +164,8 @@ abstract class MotionGame(
         players = setup.names.mapIndexed { i, name -> PlayerScore(i, name) }
         popups.clear()
         hands.forEach { it.trail.clear(); it.valid = false }
+        // Whoever stood there last time may have moved, or be someone else.
+        bodies.forEach { it.seen = false }
         hudKey = Int.MIN_VALUE
         phase = Phase.COUNTDOWN
         onRoundStart()
@@ -219,7 +236,9 @@ abstract class MotionGame(
                         }
                     }
                 } else {
+                    val before = ceilInt(timeLeft)
                     elapsed += dt
+                    if (ticksAtEnd && ceilInt(timeLeft).let { it < before && it in 1..LAST_TICKS }) audio.play(Audio.Sfx.TICK)
                     onTick(dt)
                     if (isFinished()) {
                         phase = Phase.OVER
@@ -265,6 +284,8 @@ abstract class MotionGame(
     protected open fun onSwipe(slot: Int, side: Int, x0: Float, y0: Float, x1: Float, y1: Float, speed: Float) {}
     /** Every tracked player on every pose frame (any phase); joints are normalized, use [map] for world. */
     protected open fun onPose(slot: Int, joints: List<Joint>) {}
+    /** What [slot] should react to now; the simulated players in the tests play by it. */
+    internal open fun cues(slot: Int): List<Cue> = emptyList()
     protected abstract fun drawWorld(c: Canvas, art: Art)
     /** Small status under the timer, e.g. "Saves 4". */
     protected open fun hudExtra(): String? = null
@@ -280,6 +301,8 @@ abstract class MotionGame(
     private var hudCache = ""
     protected open fun handColor(slot: Int, side: Int): Int = Art.playerColor(slot)
     protected open val showTrails: Boolean get() = true
+    /** The last seconds tick; not over music. */
+    protected open val ticksAtEnd: Boolean get() = true
     /** One line per player for the results screen. */
     open fun resultDetail(p: PlayerScore): String = "${p.hits} hits, best combo ${p.bestCombo}"
     /** Card art for the game picker; [t] is seconds for animation. */
@@ -298,10 +321,16 @@ abstract class MotionGame(
         val points = base * multiplier(p.combo)
         p.score += points
         popup(x, y, label?.let { "$it +$points" } ?: "+$points", Art.playerColor(slot))
+        if (multiplier(p.combo) > multiplier(p.combo - 1)) {
+            popup(x, max(y, POPUP_TOP) + 0.07f, "COMBO x${multiplier(p.combo)}", Art.ACCENT, 5f)
+            audio.play(Audio.Sfx.GO)
+        }
         return points
     }
 
+    /** A target got away. Players who left the camera's view are not charged for what they cannot see. */
     protected fun miss(slot: Int, x: Float, y: Float, label: String = "MISS") {
+        if (!inView(slot)) return
         val p = score(slot)
         p.combo = 0
         p.misses++
@@ -318,7 +347,8 @@ abstract class MotionGame(
     }
 
     protected fun popup(x: Float, y: Float, text: String, color: Int, size: Float = 4.4f) {
-        popups.add(Popup(x, y, text, color, size))
+        // They rise as they fade: start low enough to stay clear of the clock and the line below it.
+        popups.add(Popup(x, max(y, POPUP_TOP), text, color, size))
     }
 
     protected fun flash(color: Int) {
@@ -563,9 +593,11 @@ abstract class MotionGame(
     companion object {
         const val MAX_SLOTS = MoveNetTracker.MAX_PLAYERS
         const val POPUP_LIFE = 0.9f
+        const val POPUP_TOP = 0.31f
         const val TRAIL_NANOS = 250_000_000L
         private const val COUNTDOWN_S = 3f
         private const val RESUME_S = 2f
+        private const val LAST_TICKS = 5
         private const val MIN_REACH = 0.14f
 
         private fun ceilInt(v: Float) = kotlin.math.ceil(v.toDouble()).toInt()
@@ -581,7 +613,7 @@ abstract class MotionGame(
         private const val HAND_STALE_NANOS = 300_000_000L
         private const val MAX_EXTRAPOLATE_S = 0.04f
 
-        /** x1 for combos 1-7, then +1 every 8 hits, up to x4. */
+        /** x1 for combos 1-8, then +1 every 8 hits, up to x4. */
         fun multiplier(combo: Int): Int = 1 + min(max(combo - 1, 0) / 8, 3)
 
         fun distToSegment(px: Float, py: Float, x0: Float, y0: Float, x1: Float, y1: Float): Float {

@@ -41,6 +41,8 @@ class Updraft : MotionGame(
         var spawnIn = 0f
         var cloudIn = 0f
         var chains = 0
+        /** A chain is still in the sky. */
+        var busy = false
 
         fun reset() {
             stance.reset()
@@ -54,6 +56,7 @@ class Updraft : MotionGame(
             spawnIn = 0.2f
             cloudIn = 8f
             chains = 0
+            busy = false
         }
     }
 
@@ -119,19 +122,29 @@ class Updraft : MotionGame(
         val down = bird.arms - height
         // A change of joints is not a flap, and neither is slowly lowering the arms.
         if (!settling && source == bird.source && dt in 0.001f..MAX_STROKE_DT && down / dt > MIN_STROKE_SPEED) {
-            bird.vy = min(max(bird.vy, 0f) + min(down, MAX_STROKE) * LIFT, MAX_RISE)
+            bird.vy = min(max(bird.vy, 0f) + min(down, MAX_STROKE) * lift, MAX_RISE)
         }
         bird.arms = height
         bird.source = source
         bird.armsNanos = nowNanos
     }
 
+    /** Speed gained per unit of arm travel: gentle flapping is enough on Easy. A full flap moves the arms about 1.4. */
+    private val lift get() = when (level) { Level.EASY -> 0.8f; Level.NORMAL -> 0.62f; Level.HARD -> 0.5f }
+
+    /** How far from the bird a seed is still picked up. */
+    private val pickUp get() = SEED_R + BIRD_R + when (level) { Level.EASY -> 0.03f; Level.NORMAL -> 0.015f; Level.HARD -> 0f }
+
+    private val seedPoints get() = when (level) { Level.EASY -> 20; Level.NORMAL -> 35; Level.HARD -> 50 }
+
     override fun onTick(dt: Float) {
         for (slot in 0 until playerCount) {
+            // The sky of a player who stepped out of view stands still until they are back.
+            if (!inView(slot)) continue
             val bird = birds[slot]
             fly(bird, dt)
             bird.spawnIn -= dt
-            if (bird.spawnIn <= 0f && timeLeft > 4f) spawnChain(slot, bird)
+            if (bird.spawnIn <= 0f && !bird.busy && timeLeft > 4f) spawnChain(slot, bird)
             if (level != Level.EASY) {
                 bird.cloudIn -= dt
                 if (bird.cloudIn <= 0f && timeLeft > 5f) spawnCloud(slot, bird)
@@ -140,14 +153,31 @@ class Updraft : MotionGame(
             dodge(slot, bird)
         }
         chains.removeAll { ch ->
-            ch.age += dt
-            ch.age > ch.life || ch.taken == ch.size
+            if (inView(ch.slot)) ch.age += dt
+            val gone = ch.age > ch.life
+            if (gone) blownAway(ch)
+            if (gone || ch.taken == ch.size) {
+                // Finishing early brings the next chain early.
+                birds[ch.slot].busy = false
+                birds[ch.slot].spawnIn = NEXT_CHAIN_S
+            }
+            gone || ch.taken == ch.size
         }
         seeds.removeAll { it.taken || it.chain !in chains }
         clouds.removeAll { cl ->
-            cl.x += cl.dir * cl.speed * dt
+            if (inView(cl.slot)) cl.x += cl.dir * cl.speed * dt
             cl.x * cl.dir > CLOUD_START
         }
+    }
+
+    /** Seeds left behind end the combo. */
+    private fun blownAway(chain: Chain) {
+        val p = score(chain.slot)
+        if (p.combo >= 2) {
+            popup(worldX(chain.slot, birds[chain.slot].x), worldY(birds[chain.slot].y) - 0.08f, "COMBO LOST", Art.BAD, 3f)
+            audio.play(Audio.Sfx.MISS)
+        }
+        p.combo = 0
     }
 
     private fun fly(bird: Bird, dt: Float) {
@@ -175,14 +205,14 @@ class Updraft : MotionGame(
         val spread = when (level) { Level.EASY -> 0.5f; Level.NORMAL -> 0.75f; Level.HARD -> 0.9f }
         val x0 = (rng.nextFloat() * 2f - 1f) * spread
         val x1 = (x0 + (rng.nextFloat() - 0.5f) * spread).coerceIn(-spread, spread)
-        val y0 = (bird.y + (rng.nextFloat() - 0.4f) * 0.5f).coerceIn(0.15f, 0.8f)
+        val y0 = (bird.y + (rng.nextFloat() - 0.4f) * 0.5f).coerceIn(LOWEST_SEED, 0.7f)
         // Alternate climbs and glides, so arms get a rest.
-        val y1 = if (bird.chains++ % 2 == 0) min(y0 + 0.35f, 0.92f) else max(y0 - 0.35f, 0.1f)
+        val y1 = if (bird.chains++ % 2 == 0) min(y0 + 0.35f, HIGHEST_SEED) else max(y0 - 0.35f, LOWEST_SEED)
         for (i in 0 until size) {
             val k = i / (size - 1f)
             seeds.add(Seed(chain, x0 + (x1 - x0) * k, y0 + (y1 - y0) * k, i * 0.08f))
         }
-        bird.spawnIn = life * 0.5f
+        bird.busy = true
     }
 
     private fun spawnCloud(slot: Int, bird: Bird) {
@@ -200,14 +230,14 @@ class Updraft : MotionGame(
             if (s.taken || chain.slot != slot || chain.age < s.delay) continue
             val x = worldX(slot, s.x)
             val y = worldY(s.y)
-            if (!within(bx, by, x, y, SEED_R + BIRD_R)) continue
+            if (!within(bx, by, x, y, pickUp)) continue
             s.taken = true
             chain.taken++
             if (chain.taken == chain.size) {
-                hit(slot, 120, x, y, "CHAIN")
+                hit(slot, seedPoints * 4, x, y, "CHAIN")
                 audio.play(Audio.Sfx.HIT)
             } else {
-                hit(slot, 30, x, y)
+                hit(slot, seedPoints, x, y)
                 audio.play(Audio.Sfx.POP)
             }
         }
@@ -236,6 +266,14 @@ class Updraft : MotionGame(
             .minByOrNull { (it.x - b.x) * (it.x - b.x) + (it.y - b.y) * (it.y - b.y) }
             ?.let { it.x to it.y }
     }
+
+    /** Seeds and clouds in the bird's own units: across -1..1 and height 0..1. */
+    override fun cues(slot: Int): List<Cue> =
+        seeds.filter { it.chain.slot == slot && !it.taken }.map { Cue(it, it.x, it.y, it.chain.life - it.chain.age) } +
+            clouds.filter { it.slot == slot }.map { Cue(it, it.x, it.y, 0f, vx = it.dir * it.speed, avoid = true) }
+
+    /** Across the sky, -1..1. */
+    internal fun across(slot: Int): Float = birds[slot].x
 
     /** Height of [slot]'s bird, 0 (ground) to 1. */
     fun altitude(slot: Int): Float = birds[slot].y
@@ -334,6 +372,10 @@ class Updraft : MotionGame(
         /** Upper arm length in shoulder widths. */
         const val UPPER_ARM_W = 0.85f
         const val START_Y = 0.35f
+        /** Out of reach of a bird sitting on the ground or pressed against the top. */
+        const val LOWEST_SEED = 0.22f
+        const val HIGHEST_SEED = 0.82f
+        const val NEXT_CHAIN_S = 0.5f
         const val GROUND = 0.9f
         const val CEILING = 0.26f
 
@@ -342,8 +384,6 @@ class Updraft : MotionGame(
         const val FALL = 0.26f
         const val GLIDE_FALL = 0.09f
         const val MAX_RISE = 0.7f
-        /** Speed gained per unit of arm travel; a full flap moves the arms about 1.4. */
-        const val LIFT = 0.4f
         const val MAX_STROKE = 0.6f
         const val MIN_STROKE_SPEED = 1.2f
         const val MAX_STROKE_DT = 0.2f
