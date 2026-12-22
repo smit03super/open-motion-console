@@ -42,6 +42,9 @@ device test results the user reported, decisions made, and open issues. Read it 
 - Games (`games/`, shared loop `MotionGame`): Pulse Blades, Lantern Slash, Keeper, Pop Pads, Shape
   Shift. Rounds take a `Setup` (names, level, seconds); every target has an owner; rounds wait for all
   players to be in view and freeze when nobody is. Sound and music are synthesized (`Audio`, `Synth`).
+- `StartupGuard`: a start that never finishes (e.g. a driver crash) makes the next launch use a safer `StartMode`
+  (no GPU, basic, camera off) and shows what it was doing. `StartupTest` launches the real activity: keep it passing,
+  a crash there means the app does not open at all.
 - Crash report saved to disk and shown on next launch; "Share logs" from an in-memory ring buffer.
 - CI: `.github/workflows/build.yml` builds on every push to main, checks
   the pose models in `models/` (float16 + int8 MoveNet Lightning, fine-tuned for blur and dim light; see

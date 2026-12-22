@@ -100,6 +100,8 @@ class CameraController(
         requested: CameraFacing,
         preview: Preview.SurfaceProvider?,
         sharpMotion: Boolean,
+        /** Only default settings: no fixed frame rate, no shared crop. */
+        plain: Boolean,
         viewPort: () -> ViewPort?,
         onBound: (CameraDesc) -> Unit,
         onError: (Throwable) -> Unit,
@@ -110,7 +112,7 @@ class CameraController(
                 val provider = future.get()
                 val port = if (preview != null) viewPort() else null
                 val desc = try {
-                    bind(provider, requested, preview, port, sharpMotion, highFps = true)
+                    bind(provider, requested, preview, port.takeUnless { plain }, sharpMotion, highFps = !plain)
                 } catch (t: Throwable) {
                     AppLog.w("Camera bind with high frame rate and viewport failed; retrying plainly", t)
                     bind(provider, requested, preview, null, sharpMotion, highFps = false)

@@ -34,6 +34,7 @@ import java.util.Locale
 class MainActivity : ComponentActivity(), Shell.Host {
 
     private lateinit var settings: Settings
+    private lateinit var guard: StartupGuard
     private lateinit var preview: PreviewView
     private lateinit var view: ConsoleView
     private lateinit var camera: CameraController
@@ -76,6 +77,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         settings = Settings(this)
+        guard = StartupGuard(this)
         audio = Audio().apply { enabled = settings.sound }
         scoreboard = Scoreboard(this)
         shell = Shell(scoreboard, Profiles(this), audio, ui, this)
@@ -104,7 +106,14 @@ class MainActivity : ComponentActivity(), Shell.Host {
         camera = CameraController(this) { frame -> onCameraFrame(frame) }
         AppLog.i(DeviceInfo.summary(this))
 
-        CrashReporter.consumeLastCrash(this)?.let { showReport("The last session crashed", it) }
+        val crash = CrashReporter.consumeLastCrash(this)
+        val failure = guard.lastFailure
+        if (failure != null) {
+            AppLog.w("The last start did not finish; now ${guard.mode.label}")
+            showReport("The last start crashed. Now: ${guard.mode.label}", listOfNotNull(DeviceInfo.summary(this), crash, failure).joinToString("\n\n"))
+        } else if (crash != null) {
+            showReport("The last session crashed", crash)
+        }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startPipeline()
@@ -120,6 +129,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
     }
 
     override fun onPause() {
+        guard.finish()
         shell.onBackgrounded()
         super.onPause()
     }
@@ -137,6 +147,11 @@ class MainActivity : ComponentActivity(), Shell.Host {
     // ---- Pipeline ----
 
     private fun startPipeline() {
+        if (guard.mode == StartMode.NO_CAMERA) {
+            view.statusMessage = "Camera is off after repeated crashes. Share the report, or use Settings > Start mode."
+            return
+        }
+        guard.begin()
         rebuildTracker()
         startCamera()
     }
@@ -145,6 +160,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
     private var boundSize = 0L
 
     private fun startCamera() {
+        if (guard.mode == StartMode.NO_CAMERA) return
         // The viewport comes from the preview's laid-out size, so bind once it has one.
         preview.doOnLayout { bindCamera() }
     }
@@ -155,7 +171,8 @@ class MainActivity : ComponentActivity(), Shell.Host {
         camera.start(
             settings.facing,
             surface,
-            settings.sharpMotion,
+            sharpMotion = settings.sharpMotion && guard.mode < StartMode.BASIC,
+            plain = guard.mode >= StartMode.BASIC,
             viewPort = { preview.viewPort },
             onBound = { desc ->
                 // PreviewView already mirrors the front camera; mirror the back one too so both act like a mirror.
@@ -172,11 +189,18 @@ class MainActivity : ComponentActivity(), Shell.Host {
 
     /** Applies the current tracking settings; the camera thread swaps trackers on its next frame. */
     private fun rebuildTracker() {
+        if (guard.mode == StartMode.NO_CAMERA) return
         failedConfig = null
         lastPose = null
         view.pose = null
         view.statusMessage = LOADING
-        trackerConfig = TrackerConfig(PoseModel.LIGHTNING, settings.processor, settings.smoothing, ++trackerGeneration)
+        trackerConfig = TrackerConfig(
+            model = PoseModel.LIGHTNING,
+            processor = if (guard.mode >= StartMode.NO_GPU) Processor.CPU else settings.processor,
+            smoothing = settings.smoothing,
+            allowInt8 = guard.mode < StartMode.BASIC,
+            generation = ++trackerGeneration,
+        )
     }
 
     /** Analysis thread: track the frame and publish the pose. */
@@ -204,6 +228,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
             view.imageWidth = pose.imageWidth
             view.imageHeight = pose.imageHeight
             trackingFps.tick()
+            guard.onFrameTracked()
             lastPose = pose
             view.pose = pose
         } catch (t: Throwable) {
@@ -238,8 +263,13 @@ class MainActivity : ComponentActivity(), Shell.Host {
 
     override val roundSeconds: Int get() = settings.roundSeconds
     override val beatOffsetMs: Int get() = settings.beatOffsetMs
-    override var players: Int by settings::players
-    override var level: MotionGame.Level by settings::level
+    // Not "by settings::players": that reads settings while the activity is being constructed, before onCreate sets it.
+    override var players: Int
+        get() = settings.players
+        set(value) { settings.players = value }
+    override var level: MotionGame.Level
+        get() = settings.level
+        set(value) { settings.level = value }
 
     override fun trackPlayers(count: Int) {
         trackedPlayers = count
@@ -292,6 +322,12 @@ class MainActivity : ComponentActivity(), Shell.Host {
             } else {
                 resetArmed = true
                 ui.postDelayed({ resetArmed = false }, 4000)
+            }
+        },
+        Shell.SettingRow("Start mode (select to retry a normal start)", guard.mode.label) {
+            if (guard.mode != StartMode.NORMAL) {
+                guard.reset()
+                startPipeline()
             }
         },
         Shell.SettingRow("Share logs", null) {

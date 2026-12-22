@@ -1,6 +1,7 @@
 package dev.openmotion.console
 
 import android.util.Log
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
@@ -13,6 +14,20 @@ object AppLog {
 
     private val lines = ArrayDeque<String>(MAX_LINES)
     private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+
+    /** While starting up, every line also goes to disk, where it survives a crash inside a driver. */
+    private var mirror: File? = null
+
+    @Synchronized
+    fun startMirror(file: File) {
+        mirror = file
+        runCatching { file.writeText("") }
+    }
+
+    @Synchronized
+    fun stopMirror() {
+        mirror = null
+    }
 
     fun i(msg: String) = add('I', msg, null)
     fun w(msg: String, t: Throwable? = null) = add('W', msg, t)
@@ -31,6 +46,7 @@ object AppLog {
         }
         if (lines.size >= MAX_LINES) lines.removeFirst()
         lines.addLast(line)
+        mirror?.let { f -> runCatching { f.appendText(line + "\n") } }
     }
 
     @Synchronized

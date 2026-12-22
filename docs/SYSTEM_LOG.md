@@ -394,3 +394,24 @@ on 13,529 COCO people (about 70 minutes, 4 CPU cores) with simulated swing blur.
 
 **Open issues**: blur and dim light in that test are simulated; not tried on the S8. A second training stage on about
 50,000 people is running.
+
+---
+
+## 2026-12-22: Crash at launch in builds 9 to 19
+
+**Build 19** (fine-tuned model): CI passed. **User report**: build 11 crashes at launch.
+
+**Cause**: `MainActivity` had `override var players by settings::players`. Kotlin reads `settings` for that while the
+activity is being constructed, before `onCreate` sets it, so the activity could never be created. Introduced with the
+player lobby (build 9); found in the released APKs of 9, 11 and 19, not in 7 or 8. The crash came before the report
+dialog could be shown, and no test launched the activity.
+
+**Changed**
+- Plain getters and setters instead. New `StartupTest` launches, recreates, pauses and closes the real activity.
+- `StartupGuard`: unfinished starts step down to safer modes and show the previous startup log.
+- Compiled GPU programs are no longer stored on disk (suspected first, not shown to be at fault; starts may be slower).
+
+**Checks**: 48 unit tests pass; the constructor in the new release APK no longer touches `settings`.
+
+**Open issues**: since builds 9 to 19 could not open, nothing added in them has been seen working on a device. Earlier
+notes that treat reports as coming from builds 9 to 11 are doubtful. `main` still has the bug until this is merged.
