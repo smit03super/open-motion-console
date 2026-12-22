@@ -26,7 +26,7 @@ class RooftopCourier : MotionGame(
 ) {
     enum class Dodge(val label: String) { LEFT("LEAN LEFT"), RIGHT("LEAN RIGHT"), DUCK("DUCK") }
 
-    private class Obstacle(val dodge: Dodge, val at: Float) {
+    private class Obstacle(val dodge: Dodge, var at: Float) {
         /** Best dodge per player inside the judging window; 1 is just enough. */
         val best = FloatArray(MAX_SLOTS)
         val seen = BooleanArray(MAX_SLOTS)
@@ -35,7 +35,7 @@ class RooftopCourier : MotionGame(
     }
 
     /** [side] is -1 left or 1 right, [height] is up from the shoulders; both in arm's reaches. */
-    private class Parcel(val slot: Int, val at: Float, val side: Int, val height: Float) {
+    private class Parcel(val slot: Int, var at: Float, val side: Int, val height: Float) {
         var x = 0f
         var y = 0f
         var placed = false
@@ -64,7 +64,33 @@ class RooftopCourier : MotionGame(
     override fun onPlay() { settling = false }
 
     /** After a break people stand somewhere else. */
-    override fun onPausedChanged(paused: Boolean) { settling = paused }
+    override fun onPausedChanged(paused: Boolean) {
+        settling = paused
+        if (paused) makeRoom()
+    }
+
+    /**
+     * Moves the course back so that it starts again with a clear stretch. Someone still ducking under an
+     * obstacle right in front of them would otherwise have that taken for their normal stance.
+     */
+    private fun makeRoom() {
+        val next = obstacles.firstOrNull { !it.resolved } ?: return
+        val delay = RUN_UP_S - (next.at - elapsed)
+        if (delay <= 0f) return
+        val end = roundSeconds - 0.5f
+        for (o in obstacles) if (!o.resolved) {
+            o.at += delay
+            o.seen.fill(false)
+            o.best.fill(0f)
+        }
+        for (p in parcels) {
+            p.at += delay
+            p.placed = false
+        }
+        nextAt += delay
+        obstacles.removeAll { !it.resolved && it.at >= end }
+        parcels.removeAll { it.at >= end }
+    }
 
     override fun onPose(slot: Int, joints: List<Joint>) {
         val stance = stances[slot]
@@ -165,6 +191,10 @@ class RooftopCourier : MotionGame(
 
     /** What is coming next and in how many seconds, as the player should act on it. */
     fun nextDodge(): Pair<Dodge, Float>? = obstacles.firstOrNull { !it.resolved }?.let { it.dodge to it.at - elapsed }
+
+    /** Parcels within reach now; see [nextDodge] for the obstacles. */
+    override fun cues(slot: Int): List<Cue> =
+        parcels.filter { it.slot == slot && it.placed }.map { Cue(it, it.x, it.y, it.at + GRAB_LATE_S - elapsed) }
 
     // ---- Drawing ----
 
@@ -278,7 +308,8 @@ class RooftopCourier : MotionGame(
         val o = obstacles.firstOrNull { !it.resolved } ?: return
         if (o.at - elapsed > CUE_S || phase != Phase.PLAYING) return
         val color = if (amount(stances[slot], o.dodge) >= 1f) Art.GOOD else Color.WHITE
-        val x = sx(homeX(slot).coerceIn(laneLeft(slot) + 0.2f, laneLeft(slot) + laneWidth - 0.2f))
+        val edge = min(0.2f, laneWidth / 2f)
+        val x = sx(homeX(slot).coerceIn(laneLeft(slot) + edge, laneLeft(slot) + laneWidth - edge))
         val y = sy(0.27f)
         art.title(c, o.dodge.label, x, y, art.u(5f), color)
         val dx = when (o.dodge) { Dodge.LEFT -> -1f; Dodge.RIGHT -> 1f; Dodge.DUCK -> 0f }
@@ -308,6 +339,8 @@ class RooftopCourier : MotionGame(
         val BOX = Color.rgb(180, 120, 70)
         /** Seconds an obstacle is visible before it arrives. */
         const val LEAD_S = 3f
+        /** Clear course after a break. */
+        const val RUN_UP_S = 1.6f
         const val CUE_S = 1.8f
         /** Being clear at any moment in this window around the arrival counts. */
         const val EARLY_S = 0.3f

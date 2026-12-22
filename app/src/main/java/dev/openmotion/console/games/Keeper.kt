@@ -47,6 +47,7 @@ class Keeper : MotionGame(
     override fun onRoundStart() {
         balls.clear()
         shotTimer = 0.4f
+        lastSide = 1
         netShake.fill(0f)
     }
 
@@ -93,7 +94,7 @@ class Keeper : MotionGame(
         b.covered = handNear(b.owner, b.toX, b.toY, catchR)
         if (b.t >= ARRIVED && b.covered) {
             save(b)
-        } else if (b.t >= 1f + LATE) {
+        } else if ((b.t - 1f) * b.flight >= LATE_S + inputLag) {
             netShake[b.owner] = 1f
             miss(b.owner, b.toX, b.toY, "GOAL")
             return true
@@ -130,6 +131,9 @@ class Keeper : MotionGame(
             if (distToSegment(b.toX, b.toY, x0, y0, x1, y1) <= catchR) save(b)
         }
     }
+
+    override fun cues(slot: Int): List<Cue> =
+        balls.filter { it.owner == slot && !it.saved }.map { Cue(it, it.toX, it.toY, (1f - it.t) * it.flight) }
 
     override fun hudExtra(): String {
         val saves = players.sumOf { it.hits }
@@ -214,7 +218,7 @@ class Keeper : MotionGame(
         /** Fraction of the flight at which a hand already in place makes the save. */
         const val ARRIVED = 0.97f
         const val SWEEP_FROM = 0.85f
-        /** Fraction after arrival before it is a goal. */
-        const val LATE = 0.12f
+        /** Seconds after arrival, on top of the camera and TV delay, before it is a goal. */
+        const val LATE_S = 0.1f
     }
 }

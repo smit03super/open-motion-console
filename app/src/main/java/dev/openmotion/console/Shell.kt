@@ -32,6 +32,8 @@ class Shell(
     private val audio: Audio,
     private val ui: Handler,
     private val host: Host,
+    /** Seeds each round; tests pass a fixed one. */
+    private val seed: () -> Long = System::nanoTime,
 ) {
     interface Host {
         fun settingsRows(): List<SettingRow>
@@ -338,7 +340,7 @@ class Shell(
         val g = games[gameIndex]
         val count = host.players
         host.trackPlayers(count)
-        g.start(MotionGame.Setup(host.roundSeconds, List(count) { profiles.name(it) }, host.level, host.beatOffsetMs))
+        g.start(MotionGame.Setup(host.roundSeconds, List(count) { profiles.name(it) }, host.level, host.beatOffsetMs, seed()))
         game = g
         show(Screen.GAME, ID_RESTART)
         audio.play(Audio.Sfx.SELECT)
@@ -404,7 +406,7 @@ class Shell(
         hoverSpent = NO_BUTTON
         blockHover()
         val time = System.currentTimeMillis()
-        resultEntries = g.players.map { Scoreboard.Entry(it.score, time, it.slot, g.resultDetail(it), it.name) }
+        resultEntries = g.players.map { Scoreboard.Entry(it.score, time, it.slot, "${host.level.label}: ${g.resultDetail(it)}", it.name) }
         AppLog.i("Round over: ${describe(g)}, score ${resultEntries.joinToString(" and ") { it.score.toString() }}")
         // A round nobody scored in is not a high score.
         val scored = resultEntries.filter { it.score > 0 }
