@@ -34,6 +34,7 @@ import java.util.Locale
 class MainActivity : ComponentActivity(), Shell.Host {
 
     private lateinit var settings: Settings
+    private lateinit var guard: StartupGuard
     private lateinit var preview: PreviewView
     private lateinit var view: ConsoleView
     private lateinit var camera: CameraController
@@ -47,6 +48,8 @@ class MainActivity : ComponentActivity(), Shell.Host {
     @Volatile private var trackerConfig: TrackerConfig? = null
     @Volatile private var failedConfig: TrackerConfig? = null
     @Volatile private var processorLabel = "-"
+    /** Analysis thread: the previous camera frame was not tracked. */
+    private var skipped = false
     private var trackerGeneration = 0
     /** People to follow right now: one in menus, the lobby's choice in games. */
     @Volatile private var trackedPlayers = 1
@@ -74,6 +77,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         settings = Settings(this)
+        guard = StartupGuard(this)
         audio = Audio().apply { enabled = settings.sound }
         scoreboard = Scoreboard(this)
         shell = Shell(scoreboard, Profiles(this), audio, ui, this)
@@ -102,7 +106,14 @@ class MainActivity : ComponentActivity(), Shell.Host {
         camera = CameraController(this) { frame -> onCameraFrame(frame) }
         AppLog.i(DeviceInfo.summary(this))
 
-        CrashReporter.consumeLastCrash(this)?.let { showReport("The last session crashed", it) }
+        val crash = CrashReporter.consumeLastCrash(this)
+        val failure = guard.lastFailure
+        if (failure != null) {
+            AppLog.w("The last start did not finish; now ${guard.mode.label}")
+            showReport("The last start crashed. Now: ${guard.mode.label}", listOfNotNull(DeviceInfo.summary(this), crash, failure).joinToString("\n\n"))
+        } else if (crash != null) {
+            showReport("The last session crashed", crash)
+        }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startPipeline()
@@ -118,6 +129,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
     }
 
     override fun onPause() {
+        guard.finish()
         shell.onBackgrounded()
         super.onPause()
     }
@@ -135,6 +147,11 @@ class MainActivity : ComponentActivity(), Shell.Host {
     // ---- Pipeline ----
 
     private fun startPipeline() {
+        if (guard.mode == StartMode.NO_CAMERA) {
+            view.statusMessage = "Camera is off after repeated crashes. Share the report, or use Settings > Start mode."
+            return
+        }
+        guard.begin()
         rebuildTracker()
         startCamera()
     }
@@ -143,6 +160,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
     private var boundSize = 0L
 
     private fun startCamera() {
+        if (guard.mode == StartMode.NO_CAMERA) return
         // The viewport comes from the preview's laid-out size, so bind once it has one.
         preview.doOnLayout { bindCamera() }
     }
@@ -153,6 +171,8 @@ class MainActivity : ComponentActivity(), Shell.Host {
         camera.start(
             settings.facing,
             surface,
+            sharpMotion = settings.sharpMotion && guard.mode < StartMode.BASIC,
+            plain = guard.mode >= StartMode.BASIC,
             viewPort = { preview.viewPort },
             onBound = { desc ->
                 // PreviewView already mirrors the front camera; mirror the back one too so both act like a mirror.
@@ -167,25 +187,30 @@ class MainActivity : ComponentActivity(), Shell.Host {
 
     private fun sizeKey(): Long = (preview.width.toLong() shl 32) or preview.height.toLong()
 
-    /** Picks the model for the current settings; the camera thread swaps trackers on its next frame. */
+    /** Applies the current tracking settings; the camera thread swaps trackers on its next frame. */
     private fun rebuildTracker() {
-        val model = modelFor(trackedPlayers)
+        if (guard.mode == StartMode.NO_CAMERA) return
         failedConfig = null
         lastPose = null
         view.pose = null
         view.statusMessage = LOADING
-        trackerConfig = TrackerConfig(model, settings.processor, settings.smoothing, ++trackerGeneration)
+        trackerConfig = TrackerConfig(
+            model = PoseModel.LIGHTNING,
+            processor = if (guard.mode >= StartMode.NO_GPU) Processor.CPU else settings.processor,
+            smoothing = settings.smoothing,
+            allowInt8 = guard.mode < StartMode.BASIC,
+            generation = ++trackerGeneration,
+        )
     }
-
-    /** Two players always use the fast model: two passes of the accurate one would halve the frame rate. */
-    private fun modelFor(players: Int) =
-        if (settings.accurateModel && players == 1) PoseModel.THUNDER else PoseModel.LIGHTNING
 
     /** Analysis thread: track the frame and publish the pose. */
     private fun onCameraFrame(frame: CameraController.CameraFrame) {
         cameraFps.tick()
         val config = trackerConfig ?: return
         if (config == failedConfig) return
+        // Menus only need a pointer: half the tracking there keeps the phone cooler, so games run faster for longer.
+        skipped = !view.playing && !skipped
+        if (skipped) return
         try {
             var t = tracker
             if (t == null || t.config != config) {
@@ -203,6 +228,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
             view.imageWidth = pose.imageWidth
             view.imageHeight = pose.imageHeight
             trackingFps.tick()
+            guard.onFrameTracked()
             lastPose = pose
             view.pose = pose
         } catch (t: Throwable) {
@@ -225,7 +251,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
                 view.renderFps(), cameraFps.rate(), fps, trackingFps.rate(),
             ),
             if (f != null) {
-                "Inference ${f.inferenceMs} | Camera-to-pose ${f.latencyMs} | Pose-to-draw ${view.poseToDrawMs} ms"
+                "Inference ${f.inferenceMs} | Camera-to-pose ${f.latencyMs} | Pose-to-draw ${view.poseToDrawMs} ms | Shutter ${camera.exposureLabel} | Drawn ${view.drawHeight}p"
             } else {
                 "Inference -"
             },
@@ -237,14 +263,16 @@ class MainActivity : ComponentActivity(), Shell.Host {
 
     override val roundSeconds: Int get() = settings.roundSeconds
     override val beatOffsetMs: Int get() = settings.beatOffsetMs
-    override var players: Int by settings::players
-    override var level: MotionGame.Level by settings::level
+    // Not "by settings::players": that reads settings while the activity is being constructed, before onCreate sets it.
+    override var players: Int
+        get() = settings.players
+        set(value) { settings.players = value }
+    override var level: MotionGame.Level
+        get() = settings.level
+        set(value) { settings.level = value }
 
     override fun trackPlayers(count: Int) {
-        if (count == trackedPlayers) return
-        val modelChanges = modelFor(count) != modelFor(trackedPlayers)
         trackedPlayers = count
-        if (modelChanges && trackerConfig != null) rebuildTracker()
     }
 
     override fun settingsRows(): List<Shell.SettingRow> = listOf(
@@ -262,9 +290,9 @@ class MainActivity : ComponentActivity(), Shell.Host {
         Shell.SettingRow("Beat sync (raise if blocks come before the beat)", "${settings.beatOffsetMs} ms") { d ->
             settings.beatOffsetMs = Settings.BEAT_OFFSETS.step(settings.beatOffsetMs, d)
         },
-        Shell.SettingRow("One-player tracking", if (settings.accurateModel) "Accurate" else "Fast") {
-            settings.accurateModel = !settings.accurateModel
-            rebuildTracker()
+        Shell.SettingRow("Sharp motion (turn off if the picture is too dark)", onOff(settings.sharpMotion)) {
+            settings.sharpMotion = !settings.sharpMotion
+            startCamera()
         },
         Shell.SettingRow("Processor", settings.processor.name.lowercase().replaceFirstChar { it.uppercase() }) { d ->
             settings.processor = Processor.values().asList().step(settings.processor, d)
@@ -294,6 +322,12 @@ class MainActivity : ComponentActivity(), Shell.Host {
             } else {
                 resetArmed = true
                 ui.postDelayed({ resetArmed = false }, 4000)
+            }
+        },
+        Shell.SettingRow("Start mode (select to retry a normal start)", guard.mode.label) {
+            if (guard.mode != StartMode.NORMAL) {
+                guard.reset()
+                startPipeline()
             }
         },
         Shell.SettingRow("Share logs", null) {
@@ -343,7 +377,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_UP) shell.onClick(event.x, event.y)
+        if (event.actionMasked == MotionEvent.ACTION_UP) shell.onClick(view.toDrawing(event.x), view.toDrawing(event.y))
         return true
     }
 

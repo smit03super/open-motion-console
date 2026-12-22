@@ -25,7 +25,6 @@ enum class Processor { AUTO, CPU, GPU }
  */
 enum class PoseModel(val asset: String, val cpuAsset: String, val inW: Int, val inH: Int, val label: String) {
     LIGHTNING("movenet_lightning.tflite", "movenet_lightning_int8.tflite", 192, 192, "MoveNet Lightning"),
-    THUNDER("movenet_thunder.tflite", "movenet_thunder_int8.tflite", 256, 256, "MoveNet Thunder"),
 }
 
 /** [generation] changes on every rebuild request, so an identical config still gets a fresh tracker. */
@@ -33,6 +32,8 @@ data class TrackerConfig(
     val model: PoseModel,
     val processor: Processor,
     val smoothing: Boolean,
+    /** False keeps the CPU on the float16 model. */
+    val allowInt8: Boolean,
     val generation: Int,
 )
 
@@ -56,7 +57,7 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
     private val smoother = PlayerSmoother(MAX_PLAYERS)
     private val modelBuffers = HashMap<String, ByteBuffer>()
     /** Cleared when the int8 model proves unusable on this device, so the CPU falls back to float16. */
-    @Volatile private var int8Usable = true
+    @Volatile private var int8Usable = config.allowInt8
     /** Whose keypoints this frame updated, and what to repeat for the other one. */
     private val fresh = BooleanArray(MAX_PLAYERS)
     private val lastPoses = arrayOfNulls<PlayerPose>(MAX_PLAYERS)
@@ -259,7 +260,10 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
     // ---- Engine setup and tuning ----
 
     private fun createPrimary(): Engine {
-        val tuning = TrackerTuning.load(context, model) ?: tune().also { TrackerTuning.save(context, model, it) }
+        // With the CPU chosen the GPU is never touched, not even to time it.
+        val cpuOnly = config.processor == Processor.CPU
+        val key = model.name + (if (cpuOnly) "_cpu" else "") + (if (config.allowInt8) "" else "_f16")
+        val tuning = TrackerTuning.load(context, key) ?: tune(cpuOnly).also { TrackerTuning.save(context, key, it) }
         val auto = if (config.processor == Processor.AUTO) " (auto)" else ""
         val wantGpu = when (config.processor) {
             Processor.CPU -> false
@@ -281,7 +285,7 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
     }
 
     /** Times CPU at each thread count and the GPU once, on a blank frame. Runs once per model and app version. */
-    private fun tune(): TrackerTuning {
+    private fun tune(cpuOnly: Boolean): TrackerTuning {
         var bestThreads = THREAD_CHOICES.last()
         var bestCpu = Double.MAX_VALUE
         val report = StringBuilder("Tuning ${model.label}:")
@@ -293,7 +297,7 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
                 bestThreads = t
             }
         }
-        val gpuMs = runCatching { build(gpu = true, threads = 1).use { e -> median { e.invokeBlank() } } }
+        val gpuMs = if (cpuOnly) Double.MAX_VALUE else runCatching { build(gpu = true, threads = 1).use { e -> median { e.invokeBlank() } } }
             .onFailure { AppLog.w("GPU benchmark failed", it) }
             .getOrDefault(Double.MAX_VALUE)
         if (gpuMs < Double.MAX_VALUE) report.append(", GPU %.1f ms".format(gpuMs)) else report.append(", GPU unavailable")
@@ -330,6 +334,7 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
             }
         }
         val options = Interpreter.Options()
+        AppLog.i("Loading $asset on $kind" + if (gpu) "" else " x$threads")
         val delegate = if (gpu) GpuDelegate(gpuOptions()) else null
         if (delegate != null) options.addDelegate(delegate) else options.setNumThreads(threads)
         val interpreter = try {
@@ -348,11 +353,13 @@ class MoveNetTracker(private val context: Context, val config: TrackerConfig) : 
         }
     }
 
-    /** Tuned for the same model run every frame; compiled GPU programs are kept on disk for fast starts. */
+    /**
+     * Tuned for the same model run every frame. Compiled programs are not kept on disk: a phone's driver may
+     * crash the app when loading them back, and that would repeat at every launch.
+     */
     private fun gpuOptions(): GpuDelegateFactory.Options = GpuDelegateFactory.Options().apply {
         setPrecisionLossAllowed(true)
         setInferencePreference(GpuDelegateFactory.Options.INFERENCE_PREFERENCE_SUSTAINED_SPEED)
-        setSerializationParams(context.codeCacheDir.absolutePath, "${model.name}_${TrackerTuning.appVersion(context)}")
     }
 
     /** Median milliseconds of [run] after a warm-up. */
@@ -584,15 +591,15 @@ data class TrackerTuning(val cpuThreads: Int, val gpuWins: Boolean) {
 
         private fun key(context: Context, name: String) = "${name}_v${appVersion(context)}"
 
-        fun load(context: Context, model: PoseModel): TrackerTuning? {
-            val parts = prefs(context).getString(key(context, model.name), null)?.split(',') ?: return null
+        fun load(context: Context, name: String): TrackerTuning? {
+            val parts = prefs(context).getString(key(context, name), null)?.split(',') ?: return null
             val threads = parts.getOrNull(0)?.toIntOrNull() ?: return null
             val gpu = parts.getOrNull(1)?.toBooleanStrictOrNull() ?: return null
             return TrackerTuning(threads.coerceIn(1, 8), gpu)
         }
 
-        fun save(context: Context, model: PoseModel, tuning: TrackerTuning) {
-            prefs(context).edit().putString(key(context, model.name), "${tuning.cpuThreads},${tuning.gpuWins}").apply()
+        fun save(context: Context, name: String, tuning: TrackerTuning) {
+            prefs(context).edit().putString(key(context, name), "${tuning.cpuThreads},${tuning.gpuWins}").apply()
         }
 
         /** A stored yes/no measurement, or null if it was never taken on this version. */

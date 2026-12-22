@@ -312,3 +312,106 @@ line up; Shape Shift needs more pose variety.
   int8 accuracy is good enough for slicing. If hands jitter more, the second engine can go back to float16.
 - Viewport binding unverified in DeX; if the camera fails to start, the fallback binds without it.
 - New Shape Shift poses (hands on head/hips, leans) have guessed angles; tune tolerances from play tests.
+
+---
+
+## 2026-12-21: Hardware pass: camera shutter, drawing size, heat
+
+**Builds 10 and 11**: CI passed. Build 11 is `main` after PR #7 (same code as 10). User asked for the fast model by
+default (it already was) and for more efficient use of the hardware. No device numbers yet.
+
+**Changed**
+- Camera exposure was automatic, which can hold the shutter open for up to 33 ms at 30 fps and blur fast hands.
+  `MotionExposure` now asks for 8.3 ms with matching gain where the camera allows manual control.
+- Overlay drawing is capped at 1080 lines and drops to 720 after 4 slow seconds in a game (`RenderScale`).
+- Menus track every other camera frame: less heat before and between rounds.
+- Stats overlay shows the real shutter time, ISO and drawing height.
+
+**Checked and left alone**: camera preview stays on TextureView (the back camera must be mirrored, which SurfaceView
+cannot do on Android 9); 32-bit libraries stay (3.5 MB, needed by cheap phones).
+
+**Checks**: 43 unit tests pass, including a simulated camera in normal, dim, dark, changing and 50 Hz light and one
+that ignores manual requests. Not tried on a real camera.
+
+**Open issues**
+- Does the S8 rear camera accept manual exposure, and is the picture bright enough? The "Shutter" stat answers it.
+- Two-player frame rate on the S8 is still unmeasured.
+
+---
+
+## 2026-12-21: Minified release APK
+
+**Build 13** (hardware pass): CI passed; no device results yet. There is no build 12 from this branch.
+
+**Changed**: the user's request arrived in two fragments ("Put min for apk if", "Ci"), read as "minify the APK in CI".
+Release builds now use R8 and resource shrinking. App code 7.5 MB -> 1.1 MB, APK 29.6 MB -> 27.2 MB. Names are not
+obfuscated, so shared crash reports stay readable.
+
+**Checks**: 43 unit tests pass (they run the unminified variant). In the minified APK, all TensorFlow Lite classes,
+all 69 native methods and every class named in the manifest are still present. Not run on a device.
+
+**Open issues**: the two pose models are 17.3 MB of the 27.2 MB. Removing Thunder ("Accurate") would save 12.6 MB;
+waiting for the user's answer.
+
+---
+
+## 2026-12-21: Both lines of work combined
+
+**Build 16**: CI passed, but it holds only the working branch and lacks the changes in builds 14 and 15 (pushed to
+main by another session meanwhile). Superseded: do not test it.
+
+**Changed**: merged main (int8 CPU engines, hand ownership, shared viewport, new Pulse Blades and Shape Shift rules)
+into `claude/awesome-shannon-ie6oep` with the short camera shutter, drawing size, cooler menus and minified APK.
+Fixed: after a camera restart the old manual exposure could stay on; every bind now starts from automatic.
+
+**Checks**: 43 unit tests pass; all four models load and run. Not run on a device. Local APK 37.2 MB: the two int8
+models added about 10 MB, more than minifying saved.
+
+---
+
+## 2026-12-21: Accurate tracking option removed
+
+**Build 17**: CI passed. **Changed**: at the user's request, removed MoveNet Thunder and the "One-player tracking"
+setting; Lightning (float16 on GPU, int8 on CPU) is the only model. APK 37.2 MB -> 17.5 MB. 43 unit tests pass.
+
+---
+
+## 2026-12-22: Pose model fine-tuned for fast hands and dim light
+
+**Build 18** (Accurate option removed): CI passed. User asked to fine-tune the fast model and make it better all round.
+
+**Changed**: both MoveNet Lightning files now come from `models/` in the repo instead of a download. They were fine-tuned
+on 13,529 COCO people (about 70 minutes, 4 CPU cores) with simulated swing blur. Same graph and size as before.
+
+**Test** (2,336 people from COCO val2017, never used in training). Joints within 20% of torso length, stock -> new:
+
+| | wrists, GPU file | all joints, GPU file | wrists, CPU file | all joints, CPU file |
+|---|---|---|---|---|
+| sharp | 70.7 -> 70.9 | 79.3 -> 81.4 | 66.7 -> 65.9 | 77.2 -> 78.9 |
+| smeared | 34.8 -> 66.8 | 70.1 -> 78.9 | 33.4 -> 62.3 | 68.4 -> 76.8 |
+| swung around the elbow (not trained on) | 39.4 -> 62.8 | 70.7 -> 78.3 | 37.0 -> 59.2 | 69.1 -> 75.8 |
+| dim and grainy | 38.6 -> 56.8 | 54.1 -> 72.9 | 35.6 -> 50.5 | 51.5 -> 69.1 |
+
+**Open issues**: blur and dim light in that test are simulated; not tried on the S8. A second training stage on about
+50,000 people is running.
+
+---
+
+## 2026-12-22: Crash at launch in builds 9 to 19
+
+**Build 19** (fine-tuned model): CI passed. **User report**: build 11 crashes at launch.
+
+**Cause**: `MainActivity` had `override var players by settings::players`. Kotlin reads `settings` for that while the
+activity is being constructed, before `onCreate` sets it, so the activity could never be created. Introduced with the
+player lobby (build 9); found in the released APKs of 9, 11 and 19, not in 7 or 8. The crash came before the report
+dialog could be shown, and no test launched the activity.
+
+**Changed**
+- Plain getters and setters instead. New `StartupTest` launches, recreates, pauses and closes the real activity.
+- `StartupGuard`: unfinished starts step down to safer modes and show the previous startup log.
+- Compiled GPU programs are no longer stored on disk (suspected first, not shown to be at fault; starts may be slower).
+
+**Checks**: 48 unit tests pass; the constructor in the new release APK no longer touches `settings`.
+
+**Open issues**: since builds 9 to 19 could not open, nothing added in them has been seen working on a device. Earlier
+notes that treat reports as coming from builds 9 to 11 are doubtful. `main` still has the bug until this is merged.
