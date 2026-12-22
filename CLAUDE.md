@@ -5,7 +5,7 @@ Repo: smit03super/open-motion-console (public, MIT, branch: main)
 ## Goal
 Open-source, subscription-free motion-game console for Android: a phone's camera tracks the
 player's body (MoveNet on TensorFlow Lite) and drives simple active games on a TV. Total hardware budget
-under $50 USD. No accounts, no cloud, no subscriptions.
+under $50 USD. No accounts, no cloud, no subscriptions. The only network use is the updater, which reads GitHub releases.
 
 ## System log (required)
 `docs/SYSTEM_LOG.md` is the project's running record. At the end of every session, append a
@@ -51,6 +51,10 @@ device test results the user reported, decisions made, and open issues. Read it 
 - `StartupGuard`: a start that never finishes (e.g. a driver crash) makes the next launch use a safer `StartMode`
   (no GPU, basic, camera off) and shows what it was doing. `StartupTest` launches the real activity: keep it passing,
   a crash there means the app does not open at all.
+- `Updater`: at start, checks the latest GitHub release, downloads a newer build and offers it on the home screen and in settings.
+  Android asks before each install; `UpdateRestart` reopens the app after it (Android 9 and older). Only builds from `main` are
+  "latest"; other branches publish prereleases, which the app ignores. The signing key exists only in the Actions cache:
+  `keep-signing-key.yml` keeps it alive, and a build without it fails rather than making a new one.
 - Crash report saved to disk and shown on next launch; "Share logs" from an in-memory ring buffer.
 - CI: `.github/workflows/build.yml` builds on every push to main, checks
   the pose models in `models/` (float16 + int8 MoveNet Lightning, fine-tuned for blur and dim light; see

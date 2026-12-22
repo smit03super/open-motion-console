@@ -42,6 +42,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
     private lateinit var audio: Audio
     private lateinit var shell: Shell
     private lateinit var scoreboard: Scoreboard
+    private lateinit var updater: Updater
 
     private val ui = Handler(Looper.getMainLooper())
     /** Created, used and closed only on the camera analysis thread (GPU delegates need that). */
@@ -86,6 +87,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
         guard = StartupGuard(this)
         audio = Audio().apply { enabled = settings.sound }
         scoreboard = Scoreboard(this)
+        updater = Updater(this)
         shell = Shell(scoreboard, Profiles(this), audio, ui, this)
 
         preview = PreviewView(this).apply {
@@ -127,6 +129,8 @@ class MainActivity : ComponentActivity(), Shell.Host {
             permissionLauncher.launch(Manifest.permission.CAMERA)
         }
         ui.post(hudUpdater)
+        // In every start mode: a newer build may be the fix for whatever made this one start safely.
+        updater.check()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -144,6 +148,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
         ui.removeCallbacksAndMessages(null)
         view.release()
         shell.release()
+        updater.release()
         camera.post { tracker?.close(); tracker = null }
         camera.release()
         audio.release()
@@ -285,6 +290,12 @@ class MainActivity : ComponentActivity(), Shell.Host {
         trackedPlayers = count
     }
 
+    override val updateReady: Boolean get() = updater.ready
+
+    override fun installUpdate() {
+        ui.post { updater.advance() }
+    }
+
     override fun settingsRows(): List<Shell.SettingRow> = listOf(
         Shell.SettingRow("Camera", if (settings.facing == CameraFacing.FRONT) "Front" else "Back") {
             settings.facing = if (settings.facing == CameraFacing.FRONT) CameraFacing.BACK else CameraFacing.FRONT
@@ -344,6 +355,7 @@ class MainActivity : ComponentActivity(), Shell.Host {
                 startPipeline()
             }
         },
+        Shell.SettingRow("App update", updater.label) { installUpdate() },
         Shell.SettingRow("Share logs", null) {
             shareText("Open Motion logs", "${DeviceInfo.summary(this)}\nSettings: ${settingsSummary()}\n\n${AppLog.dump()}")
         },

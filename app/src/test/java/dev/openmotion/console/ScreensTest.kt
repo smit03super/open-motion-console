@@ -41,8 +41,11 @@ class ScreensTest {
         override var level = MotionGame.Level.NORMAL
         var tracked = 1
         override fun trackPlayers(count: Int) { tracked = count }
-        override fun settingsRows() = List(14) { Shell.SettingRow("Setting $it", if (it < 11) "On" else null) { settingPresses++ } }
+        override fun settingsRows() = List(15) { Shell.SettingRow("Setting $it", if (it < 11) "On" else null) { settingPresses++ } }
         var settingPresses = 0
+        override var updateReady = false
+        var installs = 0
+        override fun installUpdate() { installs++ }
     }
 
     private val context: Context get() = ApplicationProvider.getApplicationContext()
@@ -395,6 +398,18 @@ class ScreensTest {
         run(1.0)
         holdOn(304)
         assertEquals(MotionGame.Phase.IDLE, g.phase)
+    }
+
+    @Test
+    fun aWaitingUpdateGetsAHomeButton() {
+        actor = { slot, cx, _ -> stand(slot, cx) }
+        run(0.5)
+        assertFalse(104 in shell.buttonCenters())
+        host.updateReady = true
+        assertEveryButtonReachable("home with update")
+        shoot("home_update")
+        holdOn(104)
+        assertEquals(1, host.installs)
     }
 
     @Test

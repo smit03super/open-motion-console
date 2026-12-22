@@ -42,6 +42,9 @@ class Shell(
         var level: MotionGame.Level
         /** How many people the camera should follow from now on. */
         fun trackPlayers(count: Int)
+        /** A newer build is downloaded and waits to be installed. */
+        val updateReady: Boolean get() = false
+        fun installUpdate() = Unit
     }
 
     class SettingRow(val label: String, val value: String?, val action: (direction: Int) -> Unit)
@@ -248,6 +251,7 @@ class Shell(
                     audio.play(Audio.Sfx.SELECT)
                 }
                 ID_SETTINGS -> openSettings(fromPause = false)
+                ID_UPDATE -> { host.installUpdate(); audio.play(Audio.Sfx.SELECT) }
             }
             Screen.LOBBY -> lobbyPress(id)
             Screen.RENAME -> renamePress(id)
@@ -464,6 +468,7 @@ class Shell(
         backdrop(c, art, current.theme, 225)
         art.left(c, "OPEN MOTION", u * 5f, u * 12f, u * 7f, Color.WHITE)
         art.left(c, "Pick a game", u * 5.2f, u * 17.5f, u * 3.2f, Art.MUTED, bold = false)
+        if (host.updateReady) textButton(c, art, ID_UPDATE, "Update ready", w - u * 84f, u * 6f, w - u * 58f, u * 14f, primary = true)
         textButton(c, art, ID_SCORES, "Scores  \u25B3", w - u * 55f, u * 6f, w - u * 32f, u * 14f)
         textButton(c, art, ID_SETTINGS, "Settings  \u2630", w - u * 29f, u * 6f, w - u * 5f, u * 14f)
 
@@ -770,6 +775,7 @@ class Shell(
         const val ID_SETTINGS = 101
         const val ID_BACK = 102
         const val ID_START = 103
+        const val ID_UPDATE = 104
         const val ID_COUNT = 110
         const val ID_LEVEL = 120
         const val ID_PREV = 130

@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      new_signing_key:
+        description: "Make a new signing key if the old one is lost. Every installed app must then be removed and reinstalled."
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -29,8 +34,8 @@ jobs:
           python3 -m pip install --quiet ai-edge-litert numpy
           python3 tools/check_models.py models/*.tflite
 
-      # Dev-only signing key kept in the Actions cache so builds can update each other.
-      # If the cache is evicted (7 days unused), a new key is made and the app must be reinstalled once.
+      # Dev-only signing key kept in the Actions cache so builds can update each other. A cache unused for 7 days
+      # is deleted, so keep-signing-key.yml reads it regularly.
       - name: Restore signing key
         id: key
         uses: actions/cache@v4
@@ -38,8 +43,14 @@ jobs:
           path: keystore/shared-debug.jks
           key: omc-dev-signing-key-v1
 
+      - name: Stop if the signing key is lost
+        if: steps.key.outputs.cache-hit != 'true' && !inputs.new_signing_key
+        run: |
+          echo "::error::The signing key is gone from the cache. A build with another key cannot update installed apps. Run this workflow by hand with new_signing_key to accept that."
+          exit 1
+
       - name: Create signing key
-        if: steps.key.outputs.cache-hit != 'true'
+        if: steps.key.outputs.cache-hit != 'true' && inputs.new_signing_key
         run: |
           mkdir -p keystore
           keytool -genkeypair -storetype JKS -keystore keystore/shared-debug.jks \
@@ -63,4 +74,8 @@ jobs:
           tag_name: build-${{ github.run_number }}
           name: Build ${{ github.run_number }}
           body: Automatic build. Download the APK below on the device and install it.
+          target_commitish: ${{ github.sha }}
+          # The app updates itself to the latest release, which only main may provide.
+          prerelease: ${{ github.ref != 'refs/heads/main' }}
+          make_latest: ${{ github.ref == 'refs/heads/main' }}
           files: OpenMotion-${{ github.run_number }}.apk

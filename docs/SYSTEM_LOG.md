@@ -501,3 +501,19 @@ change reloaded the model for 4-6 s.
 - Updraft's flailing-player test failed at random (it cannot steer); its steering test covers scoring.
 
 **Open**: whether GPU + CPU now wins on the S8; heat; difficulty.
+
+---
+
+## 2026-12-22: Updates from inside the app
+
+**Build 26** (CPU threads, no model reloads, play log): CI passed. No device report yet.
+
+**Changed**
+- The app finds, downloads (checked against GitHub's SHA-256 and our signing key) and installs newer builds. The user approved
+  the internet and install permissions this needs. Metered connections only get a notice.
+- Builds from other branches are now prereleases, so the app follows `main` only.
+- The signing key cannot be moved to repository secrets from the agent's environment (blocked). Instead a workflow reads the
+  cached key three times a week, and a build without the key stops instead of silently making a new one. The schedule only runs once
+  it is on `main`, and GitHub pauses schedules after 60 days without repository activity.
+
+**Not tested**: a real install from inside the app needs a device and two builds that have the updater.

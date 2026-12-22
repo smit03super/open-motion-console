@@ -1,0 +1,20 @@
+name: Keep signing key
+
+# GitHub deletes caches nobody has read for 7 days, and without the key installed apps cannot be updated.
+on:
+  schedule:
+    - cron: "17 5 * * 1,3,5"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  keep:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: keystore/shared-debug.jks
+          key: omc-dev-signing-key-v1
+          fail-on-cache-miss: true
